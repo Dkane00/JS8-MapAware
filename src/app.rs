@@ -755,6 +755,8 @@ impl MapApp {
         let find = self.find.trim().to_ascii_uppercase();
         let radius = (3.5 + (zoom - 3.0).max(0.0) * 0.5).min(8.0);
         let mut hits: Vec<(Pos2, String)> = Vec::new();
+        // Callsign labels can be clicked too: (label box, dot position, call).
+        let mut label_hits: Vec<(Rect, Pos2, String)> = Vec::new();
         for i in &order {
             let p = &self.stations[*i];
             let pos = pos_of(p);
@@ -801,6 +803,7 @@ impl MapApp {
                 painter.rect_stroke(r, CornerRadius::same(3), Stroke::new(1.0, kind_color(p.st.kind, dark)), egui::StrokeKind::Inside);
                 painter.galley(r.min + Vec2::new(4.0, 1.0), g, pal.chip_text);
                 taken.push(r);
+                label_hits.push((r, pos, p.st.call.clone()));
             }
         }
 
@@ -833,15 +836,24 @@ impl MapApp {
         painter.text(Pos2::new(lg.x + 16.0, y), Align2::LEFT_CENTER, "Hollow = licence address (approx.)", FontId::proportional(12.0), pal.place_text);
 
         // ── Clicks and hover ──
+        // A label is drawn over any dot beneath it, so it is checked first.
+        let under = |p: Pos2| -> Option<(Pos2, String)> {
+            label_hits
+                .iter()
+                .find(|(r, _, _)| r.expand(1.0).contains(p))
+                .map(|(_, pos, c)| (*pos, c.clone()))
+                .or_else(|| nearest(&hits, p, radius + 6.0))
+        };
         if let Some(hp) = response.hover_pos()
-            && let Some((_, call)) = nearest(&hits, hp, radius + 6.0)
+            && let Some((_, call)) = under(hp)
         {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             response.clone().on_hover_text(call);
         }
         if response.clicked()
             && let Some(cp) = response.interact_pointer_pos()
         {
-            match nearest(&hits, cp, radius + 6.0) {
+            match under(cp) {
                 Some((pos, call)) => self.select(&call, pos),
                 None => self.selected = None,
             }
