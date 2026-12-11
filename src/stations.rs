@@ -1,0 +1,275 @@
+//! Works out what to show for each station: where it is, how we hear it,
+//! whether it hears us, and whether it was heard through a heartbeat.
+//!
+//! Rules follow JS8Map Spotter's `build_stations_from_db` (KW3KW, GPL-3.0):
+//! - "heard" = we decoded the station inside the time window, on this band;
+//! - "mutual" = heard, and it also hears us (it sent us an SNR report or a
+//!   message, or we replied to it with an SNR report) within the window or
+//!   the last 2 hours, whichever is longer;
+//! - "via heartbeat" = it sent to @HB or a HEARTBEAT in the window.
+
+use crate::grid;
+use crate::model::{Model, Source};
+use std::collections::{HashMap, HashSet};
+
+/// Spotter keeps "hears me" proof for at least this long, so a short time
+/// window doesn't make mutual stations flicker back to "heard".
+pub const PROOF_MIN_MS: i64 = 2 * 3600 * 1000;
+/// Stations more than this far from our dial frequency belong to another band.
+pub const BAND_HZ: f64 = 500_000.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// We hear them.
+    Heard,
+    /// We hear each other.
+    Mutual,
+}
+
+#[derive(Debug, Clone)]
+pub struct StationView {
+    pub call: String,
+    pub kind: Kind,
+    /// Best grid known (may be 4 or 6 characters, or empty).
+    pub grid: String,
+    pub latlon: Option<(f64, f64)>,
+    /// How well we hear them (dB), from the latest decode.
+    pub snr_rx: f64,
+    /// How well they hear us (dB), if they told us.
+    pub snr_tx: Option<i32>,
+    pub via_hb: bool,
+    pub dial: f64,
+    pub offset: f64,
+    pub speed: i64,
+    pub first_seen: i64,
+    pub last_seen: i64,
+    pub decodes: usize,
+}
+
+/// "W3PRTX/P" -> "W3PRTX": the same operator, portable or mobile.
+pub fn base_call(call: &str) -> &str {
+    call.split('/').next().unwrap_or(call)
+}
+
+fn on_band(my_dial: f64, dial: f64) -> bool {
+    my_dial <= 0.0 || dial <= 0.0 || (dial - my_dial).abs() <= BAND_HZ
+}
+
+/// Build the station list for the last `window_ms` milliseconds.
+pub fn build(m: &Model, window_ms: i64, now: i64) -> Vec<StationView> {
+    let me = m.my_call.as_str();
+    let cutoff = (now - window_ms).max(m.clear_ms);
+    let proof_cutoff = (now - window_ms.max(PROOF_MIN_MS)).max(m.clear_ms);
+
+    // ── Grids, from any time: latest real grid from a decode, then grids
+    //    sent in directed text (last 30 days), then heartbeat text. ──
+    let mut grids: HashMap<String, String> = HashMap::new();
+    let put = |grids: &mut HashMap<String, String>, call: &str, g: &str, overwrite: bool| {
+        if g.is_empty() {
+            return;
+        }
+        if overwrite || !grids.contains_key(call) {
+            grids.insert(call.to_string(), g.to_string());
+        }
+        grids.entry(base_call(call).to_string()).or_insert_with(|| g.to_string());
+    };
+    for s in &m.spots {
+        if !s.grid.is_empty() {
+            put(&mut grids, &s.call, &s.grid, true);
+        }
+    }
+    let month = now - 30 * 24 * 3600 * 1000;
+    for d in m.directed.iter().filter(|d| d.ts >= month && d.from != me) {
+        let up = d.text.to_ascii_uppercase();
+        if up.contains("HEARING") || up.ends_with("[TX]") {
+            continue;
+        }
+        if let Some(g) = grid::find_grid_in_text(&d.text) {
+            put(&mut grids, &d.from, &g, true);
+        }
+    }
+    for b in &m.band_text {
+        if b.text.to_ascii_uppercase().contains("HEARTBEAT")
+            && let Some(g) = grid::find_grid_in_text(&b.text)
+        {
+            put(&mut grids, &b.call, &g, false);
+        }
+    }
+
+    // ── Stations decoded in the window on this band. JS8Call's call list
+    //    keeps stations for hours, so it only adds stations seen nowhere else. ──
+    let mut active: HashMap<String, StationView> = HashMap::new();
+    let take = |active: &mut HashMap<String, StationView>, call: &str, snr: f64, dial: f64, offset: f64, speed: i64, ts: i64| {
+        let e = active.entry(call.to_string()).or_insert_with(|| StationView {
+            call: call.to_string(),
+            kind: Kind::Heard,
+            grid: String::new(),
+            latlon: None,
+            snr_rx: snr,
+            snr_tx: None,
+            via_hb: false,
+            dial,
+            offset,
+            speed,
+            first_seen: ts,
+            last_seen: ts,
+            decodes: 0,
+        });
+        e.decodes += 1;
+        e.first_seen = e.first_seen.min(ts);
+        if ts >= e.last_seen {
+            e.last_seen = ts;
+            e.snr_rx = snr;
+            if dial > 0.0 {
+                e.dial = dial;
+            }
+            if offset > 0.0 {
+                e.offset = offset;
+            }
+            if speed > 0 {
+                e.speed = speed;
+            }
+        }
+    };
+    for s in &m.spots {
+        if s.ts >= cutoff && s.call != me && s.source != Source::CallActivity && on_band(m.my_dial, s.dial) {
+            take(&mut active, &s.call, s.snr, s.dial, s.offset, s.speed, s.ts);
+        }
+    }
+    let mut call_list_only: HashMap<&str, (f64, f64, f64, i64, i64)> = HashMap::new();
+    for s in &m.spots {
+        if s.ts >= cutoff && s.call != me && s.source == Source::CallActivity && !active.contains_key(&s.call) {
+            let e = call_list_only.entry(&s.call).or_insert((s.snr, s.dial, s.offset, s.speed, s.ts));
+            if s.ts >= e.4 {
+                *e = (s.snr, s.dial, s.offset, s.speed, s.ts);
+            }
+        }
+    }
+    for (call, (snr, dial, offset, speed, ts)) in call_list_only {
+        take(&mut active, call, snr, dial, offset, speed, ts);
+    }
+
+    // ── Heard via heartbeat ──
+    let mut via_hb: HashSet<&str> = HashSet::new();
+    for d in m.directed.iter().filter(|d| d.ts >= cutoff) {
+        if d.to.starts_with("@HB") || d.text.to_ascii_uppercase().contains("@HB") {
+            via_hb.insert(&d.from);
+        }
+    }
+    for b in m.band_text.iter().filter(|b| b.ts >= cutoff) {
+        let up = b.text.to_ascii_uppercase();
+        if up.contains("@HB") || up.contains("HEARTBEAT") {
+            via_hb.insert(&b.call);
+        }
+    }
+
+    // ── Proof they hear us ──
+    let mut hears_me: HashSet<String> = HashSet::new();
+    let mut snr_of_me: HashMap<String, (i64, i32)> = HashMap::new();
+    if !me.is_empty() {
+        for d in m.directed.iter().filter(|d| d.ts >= proof_cutoff) {
+            if d.to == me && d.from != me {
+                hears_me.insert(d.from.clone());
+                hears_me.insert(base_call(&d.from).to_string());
+                let v = d.rsnr.or_else(|| crate::model::snr_in_text(&d.text));
+                if let Some(v) = v {
+                    for c in [d.from.as_str(), base_call(&d.from)] {
+                        let e = snr_of_me.entry(c.to_string()).or_insert((d.ts, v));
+                        if d.ts >= e.0 {
+                            *e = (d.ts, v);
+                        }
+                    }
+                }
+            } else if d.from == me && !d.to.is_empty() && !d.to.starts_with('@') && crate::model::snr_in_text(&d.text).is_some() {
+                // We sent them an SNR report: Spotter counts this as mutual,
+                // but it says nothing about how well they hear us.
+                hears_me.insert(d.to.clone());
+                hears_me.insert(base_call(&d.to).to_string());
+            }
+        }
+    }
+
+    // ── Put it together ──
+    let mut out: Vec<StationView> = active
+        .into_values()
+        .map(|mut v| {
+            let b = base_call(&v.call).to_string();
+            v.grid = grids.get(&v.call).or_else(|| grids.get(&b)).cloned().unwrap_or_default();
+            v.latlon = grid::grid_to_latlon(&v.grid);
+            v.via_hb = via_hb.contains(v.call.as_str());
+            if hears_me.contains(&v.call) || hears_me.contains(&b) {
+                v.kind = Kind::Mutual;
+            }
+            v.snr_tx = snr_of_me.get(&v.call).or_else(|| snr_of_me.get(&b)).map(|x| x.1);
+            if v.snr_tx.is_some() {
+                v.kind = Kind::Mutual;
+            }
+            v
+        })
+        .collect();
+    out.sort_by(|a, b| b.last_seen.cmp(&a.last_seen).then(a.call.cmp(&b.call)));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{Directed, Event, Heard};
+
+    const H: i64 = 3600 * 1000;
+
+    fn model() -> Model {
+        let mut m = Model::in_memory();
+        m.my_call = "W6MZT".into();
+        m
+    }
+
+    #[test]
+    fn heard_and_mutual() {
+        let mut m = model();
+        let now = 10 * H;
+        m.apply(Event::Spot(Heard { call: "K1ABC".into(), grid: "FN31".into(), snr: -10.0, ..Heard::default() }), now - 60_000);
+        m.apply(Event::Spot(Heard { call: "N2DEF".into(), grid: "EM73".into(), snr: -3.0, ..Heard::default() }), now - 60_000);
+        m.apply(
+            Event::Directed(Directed { from: "N2DEF".into(), to: "W6MZT".into(), extra: "-07".into(), text: "N2DEF: W6MZT SNR -07".into(), snr: -4.0, ..Directed::default() }),
+            now - 30_000,
+        );
+        let v = build(&m, H, now);
+        let k1 = v.iter().find(|s| s.call == "K1ABC").unwrap();
+        let n2 = v.iter().find(|s| s.call == "N2DEF").unwrap();
+        assert_eq!(k1.kind, Kind::Heard);
+        assert_eq!(n2.kind, Kind::Mutual);
+        assert_eq!(n2.snr_tx, Some(-7));
+        assert_eq!(n2.snr_rx, -4.0);
+        assert!(k1.latlon.is_some());
+    }
+
+    #[test]
+    fn outside_window_hidden() {
+        let mut m = model();
+        let now = 10 * H;
+        m.apply(Event::Spot(Heard { call: "K1ABC".into(), ..Heard::default() }), now - 3 * H);
+        assert!(build(&m, H, now).is_empty());
+    }
+
+    #[test]
+    fn heartbeat_grid_and_flag() {
+        let mut m = model();
+        let now = 10 * H;
+        let h = Heard { call: "K1ABC".into(), text: "K1ABC: @HB HEARTBEAT FN42".into(), utc_ms: now - 1000, ..Heard::default() };
+        m.apply(Event::BandActivity(vec![h]), now);
+        let v = build(&m, H, now);
+        assert_eq!(v[0].grid, "FN42");
+        assert!(v[0].via_hb);
+    }
+
+    #[test]
+    fn other_band_hidden() {
+        let mut m = model();
+        let now = 10 * H;
+        m.my_dial = 7_078_000.0;
+        m.apply(Event::Spot(Heard { call: "K1ABC".into(), dial: 14_078_000.0, ..Heard::default() }), now);
+        m.my_dial = 7_078_000.0;
+        assert!(build(&m, H, now).is_empty());
+    }
+}
