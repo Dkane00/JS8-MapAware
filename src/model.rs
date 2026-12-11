@@ -7,7 +7,7 @@
 use crate::api::{self, Directed, Event, Heard};
 use crate::grid;
 use rusqlite::{Connection, params};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub const KEEP_DAYS: i64 = 7;
@@ -65,6 +65,38 @@ pub struct DirectedRec {
     pub ts: i64,
 }
 
+/// Where a remembered grid came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GridHow {
+    /// JS8Call's own GRID field (it decodes the grid from heartbeats, CQs
+    /// and GRID messages). Always wins.
+    Js8Call,
+    /// A grid found in the text of a message.
+    Text,
+}
+
+impl GridHow {
+    fn code(self) -> &'static str {
+        match self {
+            GridHow::Js8Call => "js8call",
+            GridHow::Text => "text",
+        }
+    }
+    fn from_code(c: &str) -> GridHow {
+        if c == "text" { GridHow::Text } else { GridHow::Js8Call }
+    }
+}
+
+/// One entry of the callsign → grid cache. The cache never expires: an entry
+/// only changes when the station is heard with a different grid.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CacheRec {
+    pub grid: String,
+    pub how: GridHow,
+    /// When the station was last heard with this grid.
+    pub ts: i64,
+}
+
 /// A line of band activity text, kept only when a station's text changes.
 #[derive(Debug, Clone)]
 pub struct BandTextRec {
@@ -96,6 +128,8 @@ pub struct Model {
     /// Decodes already stored from JS8Call's lists: (call, source, decode time).
     /// JS8Call re-sends whole lists on every poll; each decode counts once.
     seen: HashSet<(String, Source, i64)>,
+    /// Callsign → last grid heard from JS8Call. Kept forever (not purged).
+    pub cache: HashMap<String, CacheRec>,
     db: Option<Connection>,
 }
 
@@ -117,6 +151,24 @@ pub fn snr_in_text(text: &str) -> Option<i32> {
     let i = words.iter().position(|w| *w == "SNR")?;
     let n = words.get(i + 1)?.trim_start_matches('+');
     n.parse().ok()
+}
+
+/// A grid square in the text of a message from a station about itself.
+/// HEARING replies list other callsigns and our own lines ([TX]) are not
+/// about the sender, so neither counts.
+pub fn text_grid(text: &str) -> Option<String> {
+    let up = text.to_ascii_uppercase();
+    if up.contains("HEARING") || up.ends_with("[TX]") {
+        return None;
+    }
+    grid::find_grid_in_text(text)
+}
+
+/// Band activity lines that carry the sender's own grid: heartbeats, CQs
+/// and GRID messages.
+pub fn band_text_has_grid(text: &str) -> bool {
+    let up = text.to_ascii_uppercase();
+    up.contains("HEARTBEAT") || up.contains(" CQ") || up.contains(" GRID ")
 }
 
 fn int_text(s: &str) -> Option<i32> {
@@ -147,10 +199,18 @@ impl Model {
              CREATE TABLE IF NOT EXISTS band_text(call TEXT, text TEXT, snr REAL, dial REAL,
                  offset REAL, ts INTEGER);
              CREATE INDEX IF NOT EXISTS band_text_ts ON band_text(ts);
-             CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);",
+             CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+             CREATE TABLE IF NOT EXISTS grid_cache(call TEXT PRIMARY KEY, grid TEXT,
+                 how TEXT, ts INTEGER);",
         )?;
         let mut m = Model { db: Some(db), ..Model::default() };
         m.load()?;
+        // Fill the cache from records saved before it existed.
+        let old: Vec<(String, String, i64)> =
+            m.spots.iter().filter(|s| !s.grid.is_empty()).map(|s| (s.call.clone(), s.grid.clone(), s.ts)).collect();
+        for (call, g, ts) in old {
+            m.learn_grid(&call, &g, GridHow::Js8Call, ts);
+        }
         Ok(m)
     }
 
@@ -213,6 +273,15 @@ impl Model {
         self.my_call = setting("my_call").unwrap_or_default();
         self.my_grid = setting("my_grid").unwrap_or_default();
         self.clear_ms = setting("clear_ms").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let mut st = db.prepare("SELECT call,grid,how,ts FROM grid_cache")?;
+        let rows: Vec<(String, CacheRec)> = st
+            .query_map([], |r| {
+                let how: String = r.get(2)?;
+                Ok((r.get(0)?, CacheRec { grid: r.get(1)?, how: GridHow::from_code(&how), ts: r.get(3)? }))
+            })?
+            .collect::<Result<_, _>>()?;
+        drop(st);
+        self.cache = rows.into_iter().collect();
         for s in &self.spots {
             if matches!(s.source, Source::BandActivity | Source::CallActivity) {
                 self.seen.insert((s.call.clone(), s.source, s.ts));
@@ -245,6 +314,51 @@ impl Model {
         }
     }
 
+    /// Remember a grid heard for a station. The cache never expires; an
+    /// entry changes only when the station is heard with a different grid:
+    /// - the same grid again just updates when it was last heard;
+    /// - a 4-character grid never replaces the 6-character grid inside it,
+    ///   and a 6-character one replaces its own 4-character square;
+    /// - a grid from message text never replaces JS8Call's own grid;
+    /// - an older decode (from JS8Call's history lists) never replaces a newer one.
+    pub fn learn_grid(&mut self, call: &str, grid: &str, how: GridHow, ts: i64) {
+        let g = grid::clean_grid(grid);
+        if g.is_empty() || call.is_empty() || call.len() > 12 || call == self.my_call {
+            return;
+        }
+        let new = match self.cache.get(call) {
+            None => CacheRec { grid: g, how, ts },
+            Some(old) => {
+                let same_place = old.grid.starts_with(&g) || g.starts_with(&old.grid);
+                if same_place {
+                    if ts <= old.ts && !(how == GridHow::Js8Call && old.how == GridHow::Text) {
+                        return;
+                    }
+                    let grid = if g.len() >= old.grid.len() { g } else { old.grid.clone() };
+                    let how = if how == GridHow::Js8Call { how } else { old.how };
+                    CacheRec { grid, how, ts: ts.max(old.ts) }
+                } else {
+                    if ts < old.ts || (how == GridHow::Text && old.how == GridHow::Js8Call) {
+                        return;
+                    }
+                    CacheRec { grid: g, how, ts }
+                }
+            }
+        };
+        if let Some(db) = &self.db {
+            let _ = db.execute(
+                "INSERT INTO grid_cache(call,grid,how,ts) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(call) DO UPDATE SET grid=excluded.grid, how=excluded.how, ts=excluded.ts",
+                params![call, new.grid, new.how.code(), new.ts],
+            );
+        }
+        let moved = self.cache.get(call).map(|o| o.grid != new.grid).unwrap_or(true);
+        self.cache.insert(call.to_string(), new);
+        if moved {
+            self.generation += 1;
+        }
+    }
+
     fn add_spot(&mut self, h: &Heard, ts: i64, source: Source) {
         if h.call.is_empty() || h.call.len() > 12 {
             return;
@@ -264,6 +378,9 @@ impl Model {
             ts,
             source,
         };
+        if !rec.grid.is_empty() {
+            self.learn_grid(&rec.call, &rec.grid, GridHow::Js8Call, ts);
+        }
         if let Some(db) = &self.db {
             let _ = db.execute(
                 "INSERT INTO spots VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -360,18 +477,17 @@ impl Model {
         }
         self.note_dial(d.dial);
         let rsnr = int_text(&d.extra);
-        // The sender's grid: JS8Call's GRID field, else one in the text. A
-        // HEARING reply lists callsigns, which must not be read as grids.
-        let g = if !d.grid.is_empty() {
-            d.grid.clone()
-        } else if d.text.to_ascii_uppercase().contains("HEARING") {
-            String::new()
-        } else {
-            grid::find_grid_in_text(&d.text).unwrap_or_default()
-        };
+        // JS8Call's own GRID field goes with the spot; a grid in the text is
+        // remembered separately and never beats JS8Call's.
+        if d.grid.is_empty()
+            && d.from != self.my_call
+            && let Some(g) = text_grid(&d.text)
+        {
+            self.learn_grid(&d.from, &g, GridHow::Text, now);
+        }
         let h = Heard {
             call: d.from.clone(),
-            grid: g,
+            grid: d.grid.clone(),
             snr: d.snr,
             dial: d.dial,
             offset: d.offset,
@@ -418,6 +534,12 @@ impl Model {
                 continue; // already have this decode
             }
             self.add_spot(&h, ts, Source::BandActivity);
+            if h.grid.is_empty()
+                && band_text_has_grid(&h.text)
+                && let Some(g) = text_grid(&h.text)
+            {
+                self.learn_grid(&h.call, &g, GridHow::Text, ts);
+            }
             self.add_band_text(BandTextRec {
                 call: h.call.clone(),
                 text: h.text.clone(),
@@ -522,5 +644,62 @@ mod tests {
         m.apply(Event::BandActivity(vec![h]), 2000);
         assert_eq!(m.directed.len(), 1);
         assert_eq!(m.directed[0].rsnr, Some(5));
+    }
+
+    fn cached(m: &Model, call: &str) -> String {
+        m.cache.get(call).map(|c| c.grid.clone()).unwrap_or_default()
+    }
+
+    #[test]
+    fn cache_learns_and_updates() {
+        let mut m = Model::in_memory();
+        m.my_call = "W6MZT".into();
+        m.apply(Event::Spot(Heard { call: "K1ABC".into(), grid: "FN31".into(), ..Heard::default() }), 1000);
+        assert_eq!(cached(&m, "K1ABC"), "FN31");
+        // More precise grid for the same square replaces it...
+        m.apply(Event::Spot(Heard { call: "K1ABC".into(), grid: "FN31PR".into(), ..Heard::default() }), 2000);
+        assert_eq!(cached(&m, "K1ABC"), "FN31PR");
+        // ...but the 4-character square doesn't undo it.
+        m.apply(Event::Spot(Heard { call: "K1ABC".into(), grid: "FN31".into(), ..Heard::default() }), 3000);
+        assert_eq!(cached(&m, "K1ABC"), "FN31PR");
+        assert_eq!(m.cache["K1ABC"].ts, 3000);
+        // A different grid (the station moved) replaces it.
+        m.apply(Event::Spot(Heard { call: "K1ABC".into(), grid: "EM73".into(), ..Heard::default() }), 4000);
+        assert_eq!(cached(&m, "K1ABC"), "EM73");
+        // An older decode doesn't.
+        m.learn_grid("K1ABC", "DM79", GridHow::Js8Call, 100);
+        assert_eq!(cached(&m, "K1ABC"), "EM73");
+        // Our own station isn't cached.
+        m.learn_grid("W6MZT", "CM87", GridHow::Js8Call, 5000);
+        assert!(!m.cache.contains_key("W6MZT"));
+    }
+
+    #[test]
+    fn text_grid_never_beats_js8call_grid() {
+        let mut m = Model::in_memory();
+        m.apply(Event::Spot(Heard { call: "K1ABC".into(), grid: "FN31".into(), ..Heard::default() }), 1000);
+        let d = Directed { from: "K1ABC".into(), to: "N2DEF".into(), text: "K1ABC: N2DEF MEET EM73".into(), ..Directed::default() };
+        m.apply(Event::Directed(d), 2000);
+        assert_eq!(cached(&m, "K1ABC"), "FN31");
+        // A station with no JS8Call grid gets the text grid.
+        let d = Directed { from: "N3XYZ".into(), to: "@HB".into(), text: "N3XYZ: @HB HEARTBEAT EN52".into(), ..Directed::default() };
+        m.apply(Event::Directed(d), 2000);
+        assert_eq!(cached(&m, "N3XYZ"), "EN52");
+        assert_eq!(m.cache["N3XYZ"].how, GridHow::Text);
+    }
+
+    #[test]
+    fn cache_survives_restart_and_purge() {
+        let dir = std::env::temp_dir().join(format!("js8ma-cache-{}", std::process::id()));
+        let path = dir.join("t.db");
+        {
+            let mut m = Model::open(&path).unwrap();
+            m.apply(Event::Spot(Heard { call: "K1ABC".into(), grid: "FN31".into(), ..Heard::default() }), 1000);
+            m.purge(now_ms()); // drops the 1970 spot, but not the cache
+            assert!(m.spots.is_empty());
+        }
+        let m = Model::open(&path).unwrap();
+        assert_eq!(cached(&m, "K1ABC"), "FN31");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

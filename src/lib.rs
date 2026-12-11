@@ -4,7 +4,11 @@
 //! See NOTICE.md.
 
 pub mod api;
+pub mod app;
+pub mod basemap;
 pub mod client;
+pub mod geo;
 pub mod grid;
+pub mod licence;
 pub mod model;
 pub mod stations;

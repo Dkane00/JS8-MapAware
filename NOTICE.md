@@ -14,6 +14,19 @@ heard, mutual or heard via heartbeat follow Spotter's code. JS8-MapAware is
 written from scratch in Rust and contains no Spotter source code, but it is
 built from Spotter's design, so it keeps Spotter's licence and credits KW3KW.
 
+## Map data
+
+The built-in map (`assets/basemap.json`) is made from **Natural Earth** data,
+which is in the public domain: <https://www.naturalearthdata.com>
+
+## Licence data (downloaded by the user, not included)
+
+- US amateur licences: FCC Universal Licensing System, public data.
+- Canadian amateur licences: Innovation, Science and Economic Development
+  Canada (ISED), published under the Open Government Licence – Canada.
+- ZIP / postal code positions: **GeoNames** (<https://www.geonames.org>),
+  licensed under Creative Commons Attribution 4.0.
+
 ## Related software
 
 **JS8Call** by KN4CRD and contributors, GPL-3.0. JS8-MapAware talks to it over

@@ -26,6 +26,30 @@ pub enum Kind {
     Mutual,
 }
 
+/// Where a station's map position came from, best first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Loc {
+    /// JS8Call's own GRID field, in the last 7 days.
+    Js8Call,
+    /// A grid the station sent in a message, in the last 7 days.
+    Text,
+    /// The callsign cache: a grid heard from this station before.
+    Cache,
+    /// The FCC licence address (ZIP code), looked up by the map window.
+    Fcc,
+    /// The Canadian (ISED) licence address (postal code area).
+    Ised,
+    /// Not known.
+    None,
+}
+
+impl Loc {
+    /// True when the station sent this grid itself (not a licence address).
+    pub fn from_station(self) -> bool {
+        matches!(self, Loc::Js8Call | Loc::Text | Loc::Cache)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StationView {
     pub call: String,
@@ -33,6 +57,11 @@ pub struct StationView {
     /// Best grid known (may be 4 or 6 characters, or empty).
     pub grid: String,
     pub latlon: Option<(f64, f64)>,
+    pub loc: Loc,
+    /// When the grid was heard (for JS8Call, text and cache).
+    pub loc_ts: i64,
+    /// Licence town for FCC / ISED positions ("Dayton, OH").
+    pub place: String,
     /// How well we hear them (dB), from the latest decode.
     pub snr_rx: f64,
     /// How well they hear us (dB), if they told us.
@@ -61,38 +90,33 @@ pub fn build(m: &Model, window_ms: i64, now: i64) -> Vec<StationView> {
     let cutoff = (now - window_ms).max(m.clear_ms);
     let proof_cutoff = (now - window_ms.max(PROOF_MIN_MS)).max(m.clear_ms);
 
-    // ── Grids, from any time: latest real grid from a decode, then grids
-    //    sent in directed text (last 30 days), then heartbeat text. ──
-    let mut grids: HashMap<String, String> = HashMap::new();
-    let put = |grids: &mut HashMap<String, String>, call: &str, g: &str, overwrite: bool| {
-        if g.is_empty() {
-            return;
+    // ── Grids, in order: JS8Call's own GRID field, then a grid the station
+    //    sent in message text (both newest first, from the stored 7 days);
+    //    the callsign cache and licence data are filled in further down. ──
+    let mut field: HashMap<String, (i64, String)> = HashMap::new();
+    let mut texts: HashMap<String, (i64, String)> = HashMap::new();
+    let put = |map: &mut HashMap<String, (i64, String)>, call: &str, g: &str, ts: i64| {
+        for c in [call, base_call(call)] {
+            match map.get(c) {
+                // A newer 4-character grid doesn't undo a 6-character one inside it.
+                Some((t, old)) if ts < *t || (g.len() < old.len() && old.starts_with(g)) => {}
+                _ => {
+                    map.insert(c.to_string(), (ts, g.to_string()));
+                }
+            }
         }
-        if overwrite || !grids.contains_key(call) {
-            grids.insert(call.to_string(), g.to_string());
-        }
-        grids.entry(base_call(call).to_string()).or_insert_with(|| g.to_string());
     };
-    for s in &m.spots {
-        if !s.grid.is_empty() {
-            put(&mut grids, &s.call, &s.grid, true);
+    for s in m.spots.iter().filter(|s| !s.grid.is_empty()) {
+        put(&mut field, &s.call, &s.grid, s.ts);
+    }
+    for d in m.directed.iter().filter(|d| d.from != me) {
+        if let Some(g) = crate::model::text_grid(&d.text) {
+            put(&mut texts, &d.from, &g, d.ts);
         }
     }
-    let month = now - 30 * 24 * 3600 * 1000;
-    for d in m.directed.iter().filter(|d| d.ts >= month && d.from != me) {
-        let up = d.text.to_ascii_uppercase();
-        if up.contains("HEARING") || up.ends_with("[TX]") {
-            continue;
-        }
-        if let Some(g) = grid::find_grid_in_text(&d.text) {
-            put(&mut grids, &d.from, &g, true);
-        }
-    }
-    for b in &m.band_text {
-        if b.text.to_ascii_uppercase().contains("HEARTBEAT")
-            && let Some(g) = grid::find_grid_in_text(&b.text)
-        {
-            put(&mut grids, &b.call, &g, false);
+    for b in m.band_text.iter().filter(|b| crate::model::band_text_has_grid(&b.text)) {
+        if let Some(g) = crate::model::text_grid(&b.text) {
+            put(&mut texts, &b.call, &g, b.ts);
         }
     }
 
@@ -105,6 +129,9 @@ pub fn build(m: &Model, window_ms: i64, now: i64) -> Vec<StationView> {
             kind: Kind::Heard,
             grid: String::new(),
             latlon: None,
+            loc: Loc::None,
+            loc_ts: 0,
+            place: String::new(),
             snr_rx: snr,
             snr_tx: None,
             via_hb: false,
@@ -194,7 +221,14 @@ pub fn build(m: &Model, window_ms: i64, now: i64) -> Vec<StationView> {
         .into_values()
         .map(|mut v| {
             let b = base_call(&v.call).to_string();
-            v.grid = grids.get(&v.call).or_else(|| grids.get(&b)).cloned().unwrap_or_default();
+            let pick = |map: &HashMap<String, (i64, String)>| map.get(&v.call).or_else(|| map.get(&b)).cloned();
+            if let Some((ts, g)) = pick(&field) {
+                (v.grid, v.loc, v.loc_ts) = (g, Loc::Js8Call, ts);
+            } else if let Some((ts, g)) = pick(&texts) {
+                (v.grid, v.loc, v.loc_ts) = (g, Loc::Text, ts);
+            } else if let Some(c) = m.cache.get(&v.call).or_else(|| m.cache.get(&b)) {
+                (v.grid, v.loc, v.loc_ts) = (c.grid.clone(), Loc::Cache, c.ts);
+            }
             v.latlon = grid::grid_to_latlon(&v.grid);
             v.via_hb = via_hb.contains(v.call.as_str());
             if hears_me.contains(&v.call) || hears_me.contains(&b) {
@@ -261,6 +295,32 @@ mod tests {
         let v = build(&m, H, now);
         assert_eq!(v[0].grid, "FN42");
         assert!(v[0].via_hb);
+    }
+
+    #[test]
+    fn js8call_grid_beats_text_and_cache() {
+        let mut m = model();
+        let now = 10 * H;
+        m.learn_grid("K1ABC", "DM79", crate::model::GridHow::Js8Call, now - 30 * 24 * H);
+        let d = Directed { from: "K1ABC".into(), to: "N2DEF".into(), text: "K1ABC: N2DEF GRID EM73".into(), ..Directed::default() };
+        m.apply(Event::Directed(d), now - 2000);
+        // Only a text grid so far: it beats the month-old cache entry.
+        assert_eq!(build(&m, H, now)[0].grid, "EM73");
+        assert_eq!(build(&m, H, now)[0].loc, Loc::Text);
+        m.apply(Event::Spot(Heard { call: "K1ABC".into(), grid: "FN31".into(), ..Heard::default() }), now - 5000);
+        let v = build(&m, H, now);
+        assert_eq!((v[0].grid.as_str(), v[0].loc), ("FN31", Loc::Js8Call));
+    }
+
+    #[test]
+    fn cache_places_station_without_grid() {
+        let mut m = model();
+        let now = 10 * H;
+        m.learn_grid("K1ABC", "FN31", crate::model::GridHow::Js8Call, now - 30 * 24 * H);
+        let d = Directed { from: "K1ABC/P".into(), to: "W6MZT".into(), text: "K1ABC/P: W6MZT SNR -03".into(), ..Directed::default() };
+        m.apply(Event::Directed(d), now - 1000);
+        let v = build(&m, H, now);
+        assert_eq!((v[0].grid.as_str(), v[0].loc), ("FN31", Loc::Cache));
     }
 
     #[test]

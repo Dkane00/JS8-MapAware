@@ -1,12 +1,15 @@
-//! Phase 1: a text-only station list in the terminal, to check the data
-//! before the map is built.
+//! JS8-MapAware: opens the map window. `--console` prints the station list
+//! in the terminal instead (handy for checking the data).
 //!
-//!   js8-mapaware [--host 127.0.0.1] [--port 2442] [--window 120]
+//!   js8-mapaware [--host 127.0.0.1] [--port 2442] [--console] [--window 120]
 //!                [--db FILE] [--dump FILE]
+//!   js8-mapaware --update-licences          download FCC / ISED data now
+//!   js8-mapaware --licences-from DIR        build it from files already downloaded
 
 use js8_mapaware::client::Client;
 use js8_mapaware::model::{Model, now_ms};
-use js8_mapaware::stations::{self, Kind};
+use js8_mapaware::licence::{self, Licences, UpdateState};
+use js8_mapaware::stations::{self, Kind, Loc};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -17,6 +20,9 @@ struct Args {
     window_min: i64,
     db: PathBuf,
     dump: Option<PathBuf>,
+    console: bool,
+    update_licences: bool,
+    licences_from: Option<PathBuf>,
 }
 
 fn args() -> Args {
@@ -26,6 +32,9 @@ fn args() -> Args {
         window_min: 120,
         db: dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("JS8-MapAware").join("mapaware.db"),
         dump: None,
+        console: false,
+        update_licences: false,
+        licences_from: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -36,8 +45,12 @@ fn args() -> Args {
             "--window" => a.window_min = v().parse().expect("--window minutes"),
             "--db" => a.db = PathBuf::from(v()),
             "--dump" => a.dump = Some(PathBuf::from(v())),
+            "--console" => a.console = true,
+            "--update-licences" => a.update_licences = true,
+            "--licences-from" => a.licences_from = Some(PathBuf::from(v())),
             "-h" | "--help" => {
-                println!("js8-mapaware [--host H] [--port 2442] [--window MINUTES] [--db FILE] [--dump FILE]");
+                println!("js8-mapaware [--host H] [--port 2442] [--console] [--window MINUTES (console)] [--db FILE] [--dump FILE]");
+                println!("js8-mapaware --update-licences | --licences-from DIR");
                 std::process::exit(0);
             }
             _ => { eprintln!("unknown option {k}"); std::process::exit(2) }
@@ -51,9 +64,12 @@ fn age(ms: i64) -> String {
     if s < 60 { format!("{s}s") } else if s < 3600 { format!("{}m", s / 60) } else { format!("{}h{:02}m", s / 3600, s / 60 % 60) }
 }
 
-fn print(m: &Model, window_ms: i64) {
+fn print(m: &Model, window_ms: i64, lic: &mut Option<Licences>) {
     let now = now_ms();
-    let list = stations::build(m, window_ms, now);
+    let mut list = stations::build(m, window_ms, now);
+    if let Some(l) = lic {
+        l.fill(&mut list);
+    }
     let mutual = list.iter().filter(|s| s.kind == Kind::Mutual).count();
     let placed = list.iter().filter(|s| s.latlon.is_some()).count();
     println!(
@@ -69,13 +85,14 @@ fn print(m: &Model, window_ms: i64) {
         list.len() - placed
     );
     println!("    {}", m.status);
-    println!("{:<10} {:<7} {:<7} {:>6} {:>9} {:>6} {:>4} {:>7}", "CALL", "TYPE", "GRID", "I-HEAR", "HEARS-ME", "OFFSET", "HB", "LAST");
+    println!("{:<10} {:<7} {:<7} {:<5} {:>6} {:>9} {:>6} {:>4} {:>7}", "CALL", "TYPE", "GRID", "FROM", "I-HEAR", "HEARS-ME", "OFFSET", "HB", "LAST");
     for s in &list {
         println!(
-            "{:<10} {:<7} {:<7} {:>+6.0} {:>9} {:>6.0} {:>4} {:>7}",
+            "{:<10} {:<7} {:<7} {:<5} {:>+6.0} {:>9} {:>6.0} {:>4} {:>7}",
             s.call,
             if s.kind == Kind::Mutual { "MUTUAL" } else { "heard" },
             if s.grid.is_empty() { "-" } else { &s.grid },
+            match s.loc { Loc::Js8Call => "js8", Loc::Text => "text", Loc::Cache => "cache", Loc::Fcc => "FCC", Loc::Ised => "ISED", Loc::None => "-" },
             s.snr_rx,
             s.snr_tx.map(|v| format!("{v:+}")).unwrap_or_else(|| "-".into()),
             s.offset,
@@ -87,14 +104,66 @@ fn print(m: &Model, window_ms: i64) {
 
 fn main() {
     let a = args();
+    if let Some(dir) = &a.licences_from {
+        match licence::build_from_dir(dir, &licence::default_path()) {
+            Ok(m) => println!("Built {}: {m}", licence::default_path().display()),
+            Err(e) => { eprintln!("{e}"); std::process::exit(1) }
+        }
+        return;
+    }
+    if a.update_licences {
+        let state = Arc::new(Mutex::new(UpdateState::Idle));
+        let s2 = state.clone();
+        let watch = std::thread::spawn(move || {
+            let mut last = String::new();
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                match &*s2.lock().unwrap() {
+                    UpdateState::Running(t) if *t != last => { println!("{t}"); last = t.clone(); }
+                    UpdateState::Running(_) | UpdateState::Idle => {}
+                    _ => break,
+                }
+            }
+        });
+        let r = licence::update(&licence::default_path(), &state);
+        *state.lock().unwrap() = UpdateState::Done(String::new());
+        let _ = watch.join();
+        match r {
+            Ok(m) => println!("{m}"),
+            Err(e) => { eprintln!("{e}"); std::process::exit(1) }
+        }
+        return;
+    }
     let model = match Model::open(&a.db) {
         Ok(m) => m,
         Err(e) => { eprintln!("Can't open {}: {e}", a.db.display()); std::process::exit(1) }
     };
-    println!("JS8-MapAware (receive only) — data file {}", a.db.display());
     let model = Arc::new(Mutex::new(model));
+    if !a.console {
+        let options = eframe::NativeOptions {
+            viewport: eframe::egui::ViewportBuilder::default()
+                .with_title("JS8-MapAware")
+                .with_app_id("js8-mapaware")
+                .with_inner_size([1280.0, 800.0])
+                .with_min_inner_size([640.0, 400.0]),
+            ..Default::default()
+        };
+        let (host, port, dump) = (a.host, a.port, a.dump);
+        let r = eframe::run_native(
+            "JS8-MapAware",
+            options,
+            Box::new(move |cc| Ok(Box::new(js8_mapaware::app::MapApp::new(cc, model, host, port, dump)))),
+        );
+        if let Err(e) = r {
+            eprintln!("Couldn't open the map window: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    println!("JS8-MapAware (receive only) — data file {}", a.db.display());
     let _client = Client::start(a.host, a.port, model.clone(), Arc::new(|| {}), a.dump);
     let window_ms = a.window_min * 60_000;
+    let mut lic = Licences::open(&licence::default_path());
     let mut last_gen = u64::MAX;
     let mut quiet = 0;
     loop {
@@ -104,7 +173,7 @@ fn main() {
         if m.generation != last_gen || quiet >= 12 {
             last_gen = m.generation;
             quiet = 0;
-            print(&m, window_ms);
+            print(&m, window_ms, &mut lic);
         }
     }
 }

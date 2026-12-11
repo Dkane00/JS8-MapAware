@@ -23,6 +23,7 @@ const GAP: Duration = Duration::from_millis(300);
 
 pub struct Client {
     stop: Arc<AtomicBool>,
+    refresh: Arc<AtomicBool>,
 }
 
 pub type OnChange = Arc<dyn Fn() + Send + Sync>;
@@ -33,12 +34,18 @@ impl Client {
     /// sends, for checking message formats.
     pub fn start(host: String, port: u16, model: Arc<Mutex<Model>>, on_change: OnChange, dump: Option<std::path::PathBuf>) -> Client {
         let stop = Arc::new(AtomicBool::new(false));
-        let stop2 = stop.clone();
+        let refresh = Arc::new(AtomicBool::new(false));
+        let (stop2, refresh2) = (stop.clone(), refresh.clone());
         thread::Builder::new()
             .name("js8call".into())
-            .spawn(move || run(&host, port, &model, &on_change, dump.as_deref(), &stop2))
+            .spawn(move || run(&host, port, &model, &on_change, dump.as_deref(), &stop2, &refresh2))
             .expect("start JS8Call thread");
-        Client { stop }
+        Client { stop, refresh }
+    }
+
+    /// Ask JS8Call for fresh station lists now.
+    pub fn refresh(&self) {
+        self.refresh.store(true, Ordering::Relaxed);
     }
 
     pub fn stop(&self) {
@@ -58,7 +65,7 @@ fn set_status(model: &Arc<Mutex<Model>>, on_change: &OnChange, up: bool, msg: &s
     on_change();
 }
 
-fn run(host: &str, port: u16, model: &Arc<Mutex<Model>>, on_change: &OnChange, dump: Option<&std::path::Path>, stop: &AtomicBool) {
+fn run(host: &str, port: u16, model: &Arc<Mutex<Model>>, on_change: &OnChange, dump: Option<&std::path::Path>, stop: &AtomicBool, refresh: &AtomicBool) {
     let mut dump_file = dump.and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
     let mut last_purge = Instant::now();
     while !stop.load(Ordering::Relaxed) {
@@ -103,7 +110,7 @@ fn run(host: &str, port: u16, model: &Arc<Mutex<Model>>, on_change: &OnChange, d
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {}
                 Err(_) => break,
             }
-            if last_poll.elapsed() >= POLL {
+            if last_poll.elapsed() >= POLL || refresh.swap(false, Ordering::Relaxed) {
                 last_poll = Instant::now();
                 queue.extend(["RIG.GET_FREQ", "RX.GET_BAND_ACTIVITY", "RX.GET_CALL_ACTIVITY"]);
             }

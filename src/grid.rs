@@ -42,6 +42,21 @@ pub fn grid_to_latlon(grid: &str) -> Option<(f64, f64)> {
     Some((lat, lon))
 }
 
+/// The 6-character grid square holding a latitude/longitude.
+pub fn latlon_to_grid(lat: f64, lon: f64) -> String {
+    let lon = (lon + 180.0).clamp(0.0, 359.9999);
+    let lat = (lat + 90.0).clamp(0.0, 179.9999);
+    let c = |base: u8, v: f64| (base + v as u8) as char;
+    let mut s = String::new();
+    s.push(c(b'A', lon / 20.0));
+    s.push(c(b'A', lat / 10.0));
+    s.push(c(b'0', (lon % 20.0) / 2.0));
+    s.push(c(b'0', lat % 10.0));
+    s.push(c(b'A', (lon % 2.0) * 12.0));
+    s.push(c(b'A', (lat % 1.0) * 24.0));
+    s
+}
+
 /// First word in `text` that is a grid square ("GRID EM73" or a bare "EM73").
 /// A grid after the word GRID wins over any other grid in the text.
 pub fn find_grid_in_text(text: &str) -> Option<String> {
@@ -70,6 +85,13 @@ mod tests {
         assert!(!is_valid_grid("ZZ99"));
         assert!(!is_valid_grid("W6MZT"));
         assert_eq!(clean_grid(" fn31pr "), "FN31PR");
+    }
+
+    #[test]
+    fn to_grid() {
+        assert_eq!(latlon_to_grid(39.7589, -84.1916), "EM79VS");
+        let (la, lo) = grid_to_latlon("FN31PR").unwrap();
+        assert_eq!(latlon_to_grid(la, lo), "FN31PR");
     }
 
     #[test]
