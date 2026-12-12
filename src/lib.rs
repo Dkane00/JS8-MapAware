@@ -9,6 +9,7 @@ pub mod basemap;
 pub mod client;
 pub mod geo;
 pub mod grid;
+pub mod groups;
 pub mod licence;
 pub mod mcforms;
 pub mod msglog;

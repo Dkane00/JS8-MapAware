@@ -31,7 +31,7 @@ See [NOTICE.md](NOTICE.md).
   together; a folder without them is read as `z/x/y.png` / `.jpg` tiles.
   Missing zoom levels are filled by scaling up the nearest lower-zoom tile.
   The folder is remembered; switch back to the built-in map any time.
-- Phase 4 (started): StatRep diamonds, MCForms (badge + decoded form window), QSO lines between other stations, message log. Next: group colors.
+- Phase 4 (started): StatRep diamonds, MCForms (badge + decoded form window), QSO lines between other stations, message log, group colors and group filter. Phase 4 done.
 
 ## Licence data
 
@@ -67,6 +67,7 @@ The **Settings** menu opens a small window for each group:
 - **Map & Colors…** — built-in map or map tiles, the tile folder, darker
   tiles in the dark theme, and Auto / Dark / Light colors.
 - **Callsign Lookup…** — download, update or delete the FCC / ISED data.
+- **Groups…** — the JS8Call groups watched, their colors (see below).
 - **Grid Database…** — how much is stored, clear the heard stations or the
   remembered grids (all of them, or only those not heard for 3 months,
   6 months, 1 year, 1 year 6 months or 2 years), and open the data folder.
@@ -98,6 +99,16 @@ decoded frame JS8Call reports, not only messages to you.
 The **Labels** menu has a tick box for each kind of label: callsigns, StatRep
 diamonds, MCForm badges, the pink QSO outline, place names and the legend. The **Lines**
 menu chooses the lines from you to mutual stations and the QSO lines.
+
+**Groups.** MapAware watches the JS8Call groups (such as @MAGNET or
+@AMRRON) set in JS8Call's Callsign Groups — read from JS8Call's settings the
+first time it starts, from every JS8Call copy on the computer. A station counts
+as a member of a group once it is heard sending to it in the time window, and
+its callsign gets a colored tab on the left for each group (up to three). The
+**Groups** button in the top bar shows one group's members only (the button
+then reads "@MAGNET only"; pick "All stations" to go back), and turns the tabs
+on or off. **Settings ▸ Groups…** changes the colors, adds or removes groups, and
+can add the groups set in JS8Call again.
 
 The **Log** button (or `M`) opens the **Message Log**: every message heard in
 the last 7 days, newest first, with time, frequency, SNR, sender, who it was

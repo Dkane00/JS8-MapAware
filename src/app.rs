@@ -4,6 +4,8 @@ use crate::basemap::{BBox, BaseMap};
 use crate::client::Client;
 use crate::geo;
 use crate::grid;
+use crate::groups;
+use std::collections::HashMap;
 use crate::licence::{self, Licences, UpdateState};
 use crate::model::{Model, looks_like_call, now_ms};
 use crate::msglog;
@@ -77,6 +79,21 @@ pub struct Settings {
     pub tile_folder: Option<PathBuf>,
     /// Darken tiles a little in the dark theme.
     pub dim_tiles: bool,
+    /// Watched JS8Call groups and their colors.
+    pub groups: Vec<WatchedGroup>,
+    /// The groups were filled from JS8Call once (don't refill after the
+    /// user removes them all).
+    pub groups_seeded: bool,
+    /// Color tabs on callsigns for the groups a station sent to.
+    pub group_colors: bool,
+    /// Show only the members of this group.
+    pub group_filter: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct WatchedGroup {
+    pub name: String,
+    pub color: [u8; 3],
 }
 
 impl Default for Settings {
@@ -100,6 +117,10 @@ impl Default for Settings {
             use_tiles: false,
             tile_folder: None,
             dim_tiles: true,
+            groups: Vec::new(),
+            groups_seeded: false,
+            group_colors: true,
+            group_filter: None,
         }
     }
 }
@@ -390,6 +411,11 @@ pub struct MapApp {
     win_db: bool,
     /// The message log window and its filters.
     win_log: bool,
+    win_groups: bool,
+    /// Callsign → watched groups it sent to in the time window.
+    group_of: HashMap<String, Vec<String>>,
+    new_group: String,
+    group_note: String,
     log: Vec<msglog::LogMsg>,
     log_gen: u64,
     log_kind: Option<msglog::Kind>,
@@ -422,7 +448,14 @@ impl MapApp {
         let client = Client::start(host, port, model.clone(), Arc::new(move || ctx.request_repaint()), dump);
         let loaded = Settings::load();
         let fit_pending = loaded.is_none();
-        let s = loaded.unwrap_or_default();
+        let mut s = loaded.unwrap_or_default();
+        if !s.groups_seeded {
+            // First run: watch the groups set in JS8Call.
+            if let Some((_, names)) = groups::from_js8call() {
+                s.groups = names.into_iter().enumerate().map(|(i, name)| WatchedGroup { name, color: groups::PALETTE[i % groups::PALETTE.len()] }).collect();
+            }
+            s.groups_seeded = true;
+        }
         let (tiles, tile_error) = match &s.tile_folder {
             Some(f) => match TileLayer::open(f, &cc.egui_ctx) {
                 Ok(t) => (Some(t), String::new()),
@@ -469,6 +502,10 @@ impl MapApp {
             win_lic: false,
             win_db: false,
             win_log: false,
+            win_groups: false,
+            group_of: HashMap::new(),
+            new_group: String::new(),
+            group_note: String::new(),
             log: Vec::new(),
             log_gen: u64::MAX,
             log_kind: None,
@@ -489,6 +526,8 @@ impl MapApp {
         }
         let mut list = stations::build(&m, self.s.window_min * 60_000, now_ms());
         self.qsos = stations::qsos(&m, self.s.window_min * 60_000, now_ms());
+        let watched: Vec<String> = self.s.groups.iter().map(|g| g.name.clone()).collect();
+        self.group_of = groups::members(&m, now_ms() - self.s.window_min * 60_000, &watched);
         if let Some(lic) = &mut self.lic {
             lic.fill(&mut list);
         }
@@ -519,6 +558,11 @@ impl MapApp {
     }
 
     fn visible(&self, p: &Placed) -> bool {
+        if let Some(g) = &self.s.group_filter
+            && !self.group_of.get(&p.st.call).is_some_and(|v| v.contains(g))
+        {
+            return false;
+        }
         match self.s.filter {
             Filter::All => true,
             Filter::IHear => p.st.kind == Kind::Heard,
@@ -693,7 +737,7 @@ impl MapApp {
                     _ => {}
                 }
             }
-            st.spacing.button_padding = Vec2::new(10.0, 5.0);
+            st.spacing.button_padding = Vec2::new(8.0, 5.0);
             st.spacing.item_spacing = Vec2::new(10.0, 6.0);
             st.spacing.interact_size.y = 30.0;
         }
@@ -711,7 +755,9 @@ impl MapApp {
             ui.label(RichText::new(me).strong().size(18.0).color(MY_COLOR)).on_hover_text(tip);
             ui.separator();
 
-            let count = |f: Filter| self.stations.iter().filter(|p| match f {
+            // Counts follow the Groups choice.
+            let in_group = |p: &&Placed| self.s.group_filter.as_ref().is_none_or(|g| self.group_of.get(&p.st.call).is_some_and(|v| v.contains(g)));
+            let count = |f: Filter| self.stations.iter().filter(in_group).filter(|p| match f {
                 Filter::All => true,
                 Filter::IHear => p.st.kind == Kind::Heard,
                 Filter::Mutual => p.st.kind == Kind::Mutual,
@@ -739,7 +785,7 @@ impl MapApp {
                     }
                 });
 
-            let find = ui.add(egui::TextEdit::singleline(&mut self.find).id(egui::Id::new("find")).hint_text("Find call  ( / )").desired_width(150.0));
+            let find = ui.add(egui::TextEdit::singleline(&mut self.find).id(egui::Id::new("find")).hint_text("Find  ( / )").desired_width(88.0));
             if self.focus_find {
                 find.request_focus();
                 self.focus_find = false;
@@ -782,6 +828,7 @@ impl MapApp {
             })
             .0
             .on_hover_text("Choose which lines are drawn");
+            self.groups_menu(ui);
             if ui.button("Log").on_hover_text("Message log: every message heard (M)").clicked() {
                 self.win_log = !self.win_log;
             }
@@ -825,6 +872,10 @@ impl MapApp {
                 self.win_lic = true;
                 ui.close();
             }
+            if ui.button("Groups…").on_hover_text("JS8Call groups to watch, and their colors").clicked() {
+                self.win_groups = true;
+                ui.close();
+            }
             if ui.button("Grid Database…").on_hover_text("Heard stations and remembered grids: what's stored, and clearing it").clicked() {
                 self.win_db = true;
                 self.confirm = None;
@@ -849,6 +900,7 @@ impl MapApp {
         self.settings_window(ctx, "Map & Colors", |m| &mut m.win_map, Pos2::new(x - 40.0, y + 40.0), Self::map_section);
         self.settings_window(ctx, "Callsign Lookup", |m| &mut m.win_lic, Pos2::new(x - 80.0, y + 80.0), Self::licence_section);
         self.settings_window(ctx, "Grid Database", |m| &mut m.win_db, Pos2::new(x - 120.0, y + 120.0), Self::database_section);
+        self.settings_window(ctx, "Groups", |m| &mut m.win_groups, Pos2::new(x - 160.0, y + 160.0), Self::groups_section);
     }
 
     fn settings_window(
@@ -1046,6 +1098,121 @@ impl MapApp {
             self.lic = None;
             let _ = std::fs::remove_file(&self.lic_path);
             self.built_gen = u64::MAX;
+        }
+    }
+
+    fn group_color(&self, name: &str) -> Option<Color32> {
+        self.s.groups.iter().find(|g| g.name == name).map(|g| Color32::from_rgb(g.color[0], g.color[1], g.color[2]))
+    }
+
+    /// Members of a group heard in the time window.
+    fn group_count(&self, name: &str) -> usize {
+        self.group_of.values().filter(|v| v.iter().any(|g| g == name)).count()
+    }
+
+    /// The Groups menu in the top bar: show one group's members, or all.
+    fn groups_menu(&mut self, ui: &mut egui::Ui) {
+        let title = match &self.s.group_filter {
+            Some(g) => format!("{g} only"),
+            None => "Groups".to_string(),
+        };
+        let mut btn = egui::Button::new(title);
+        if self.s.group_filter.is_some() {
+            btn = btn.fill(ui.visuals().selection.bg_fill);
+        }
+        egui::containers::menu::MenuButton::from_button(btn)
+            .ui(ui, |ui| {
+                ui.set_min_width(220.0);
+                if ui.radio(self.s.group_filter.is_none(), "All stations").clicked() {
+                    self.s.group_filter = None;
+                    ui.close();
+                }
+                let list: Vec<(String, Color32, usize)> = self.s.groups.iter().map(|g| (g.name.clone(), Color32::from_rgb(g.color[0], g.color[1], g.color[2]), self.group_count(&g.name))).collect();
+                if list.is_empty() {
+                    ui.label(RichText::new("No groups watched yet: add them under Settings, Groups…").weak());
+                }
+                for (name, color, n) in list {
+                    ui.horizontal(|ui| {
+                        let sel = self.s.group_filter.as_deref() == Some(name.as_str());
+                        if ui.radio(sel, RichText::new(format!("{name}  ({n})")).color(color)).on_hover_text(format!("Show only the {n} stations heard sending to {name}")).clicked() {
+                            self.s.group_filter = Some(name.clone());
+                            ui.close();
+                        }
+                    });
+                }
+                ui.separator();
+                ui.checkbox(&mut self.s.group_colors, "Group colors on callsigns");
+                if ui.button("Edit groups…").clicked() {
+                    self.win_groups = true;
+                    ui.close();
+                }
+            })
+            .0
+            .on_hover_text("Show the members of one JS8Call group");
+    }
+
+    /// Settings ▸ Groups: the watched groups and their colors.
+    fn groups_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("A station counts as a member of a group once it is heard sending to it (in the time window). Its callsign gets a tab in the group's color.").small());
+        ui.add_space(4.0);
+        let mut remove: Option<usize> = None;
+        let counts: Vec<usize> = self.s.groups.iter().map(|g| self.group_count(&g.name)).collect();
+        egui::Grid::new("groups_grid").num_columns(4).spacing([10.0, 4.0]).show(ui, |ui| {
+            for (i, g) in self.s.groups.iter_mut().enumerate() {
+                ui.color_edit_button_srgb(&mut g.color).on_hover_text("Change the color");
+                ui.label(RichText::new(&g.name).monospace().strong());
+                ui.label(format!("{} heard", counts[i]));
+                if ui.small_button("Remove").clicked() {
+                    remove = Some(i);
+                }
+                ui.end_row();
+            }
+        });
+        if let Some(i) = remove {
+            let g = self.s.groups.remove(i);
+            if self.s.group_filter.as_deref() == Some(g.name.as_str()) {
+                self.s.group_filter = None;
+            }
+            self.built_gen = u64::MAX;
+        }
+        ui.horizontal(|ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut self.new_group).hint_text("@GROUP").desired_width(110.0));
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if ui.button("Add").clicked() || enter {
+                match groups::clean_name(&self.new_group) {
+                    Some(n) if !self.s.groups.iter().any(|g| g.name == n) => {
+                        let color = groups::PALETTE[self.s.groups.len() % groups::PALETTE.len()];
+                        self.s.groups.push(WatchedGroup { name: n, color });
+                        self.new_group.clear();
+                        self.group_note.clear();
+                        self.built_gen = u64::MAX;
+                    }
+                    Some(n) => self.group_note = format!("{n} is already in the list."),
+                    None => self.group_note = "A group name is letters and digits, like @MAGNET.".into(),
+                }
+            }
+        });
+        ui.add_space(4.0);
+        if ui.button("Add the groups set in JS8Call").on_hover_text("Reads Callsign Groups from JS8Call's settings (Settings, General, Station), from every JS8Call copy on this computer").clicked() {
+            match groups::from_js8call() {
+                Some((file, names)) => {
+                    let mut added = 0;
+                    for n in names {
+                        if !self.s.groups.iter().any(|g| g.name == n) {
+                            let color = groups::PALETTE[self.s.groups.len() % groups::PALETTE.len()];
+                            self.s.groups.push(WatchedGroup { name: n, color });
+                            added += 1;
+                        }
+                    }
+                    let fnames: Vec<String> = file.iter().filter_map(|f| f.file_name()).map(|f| f.to_string_lossy().to_string()).collect();
+                    self.group_note = format!("Added {added} from {}.", fnames.join(", "));
+                    self.built_gen = u64::MAX;
+                }
+                None => self.group_note = "No callsign groups found in JS8Call's settings.".into(),
+            }
+        }
+        if !self.group_note.is_empty() {
+            ui.label(RichText::new(&self.group_note).small());
         }
     }
 
@@ -1466,7 +1633,14 @@ impl MapApp {
                     continue;
                 }
                 let g = painter.layout_no_wrap(p.st.call.clone(), font.clone(), pal.chip_text);
-                let mut r = Rect::from_min_size(pos + Vec2::new(radius + 4.0, -g.size().y / 2.0 - 1.0), g.size() + Vec2::new(8.0, 2.0));
+                // Group colors: a tab on the left of the callsign per group.
+                let tabs: Vec<Color32> = if self.s.group_colors {
+                    self.group_of.get(&p.st.call).map(|v| v.iter().filter_map(|n| self.group_color(n)).take(3).collect()).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let tab_w = tabs.len() as f32 * 5.5;
+                let mut r = Rect::from_min_size(pos + Vec2::new(radius + 4.0, -g.size().y / 2.0 - 1.0), g.size() + Vec2::new(8.0 + tab_w, 2.0));
                 let mcf = if self.s.mcf_badges { mcf_badge_text(&p.st.mcforms) } else { String::new() };
                 let h = r.height();
                 let mut badge_w = 0.0;
@@ -1487,8 +1661,13 @@ impl MapApp {
                 } else {
                     Stroke::new(1.0, kind_color(p.st.kind, dark))
                 };
+                for (k, c) in tabs.iter().enumerate() {
+                    let x = r.min.x + 2.0 + k as f32 * 5.5;
+                    let corner = if k == 0 { CornerRadius { nw: 2, sw: 2, ne: 0, se: 0 } } else { CornerRadius::ZERO };
+                    painter.rect_filled(Rect::from_min_max(Pos2::new(x, r.min.y + 2.0), Pos2::new(x + 4.0, r.max.y - 2.0)), corner, *c);
+                }
                 painter.rect_stroke(r, CornerRadius::same(3), border, egui::StrokeKind::Inside);
-                painter.galley(r.min + Vec2::new(4.0, 1.0), g, pal.chip_text);
+                painter.galley(r.min + Vec2::new(4.0 + tab_w, 1.0), g, pal.chip_text);
                 let mut label = r;
                 if !mcf.is_empty() {
                     let b = badge(&painter, &mcf, mcf_color(&p.st.mcforms[0].msg.form_id), label.max.x + 2.0, r.center().y, h);
@@ -1858,26 +2037,39 @@ impl MapApp {
             Hollow,
             Dash(Color32),
             Outline(Color32),
+            Tab(Color32),
             Diamond,
             Series,
         }
-        let mut items: Vec<(Mark, &str)> = vec![
+        let mut items: Vec<(Mark, String)> = [
             (Mark::Dot(kind_color(Kind::Heard, dark)), "I hear"),
             (Mark::Dot(kind_color(Kind::Mutual, dark)), "Mutual"),
             (Mark::Ring(HB_GOLD), "Heard via heartbeat"),
             (Mark::Hollow, "Hollow = licence address (approx.)"),
-        ];
+        ]
+        .into_iter()
+        .map(|(m, t)| (m, t.to_string()))
+        .collect();
         if self.s.sr_badges {
-            items.push((Mark::Diamond, "Diamond = sent a StatRep (see CommStat)"));
+            items.push((Mark::Diamond, "Diamond = sent a StatRep (see CommStat)".into()));
         }
         if self.s.mcf_badges {
-            items.push((Mark::Series, "MCForm, by series (click to read)"));
+            items.push((Mark::Series, "MCForm, by series (click to read)".into()));
         }
         if self.s.qso_badges {
-            items.push((Mark::Outline(QSO_PINK), "In a QSO (dim after 15 min)"));
+            items.push((Mark::Outline(QSO_PINK), "In a QSO (dim after 15 min)".into()));
         }
         if self.s.qso_lines {
-            items.push((Mark::Dash(QSO_TEAL), "QSO between other stations"));
+            items.push((Mark::Dash(QSO_TEAL), "QSO between other stations".into()));
+        }
+        if self.s.group_colors && self.s.labels {
+            // Only groups with someone on the map.
+            for g in &self.s.groups {
+                let n = self.stations.iter().filter(|p| p.world.is_some() && self.visible(p) && self.group_of.get(&p.st.call).is_some_and(|v| v.contains(&g.name))).count();
+                if n > 0 {
+                    items.push((Mark::Tab(Color32::from_rgb(g.color[0], g.color[1], g.color[2])), format!("Sent to {}  ({n})", g.name)));
+                }
+            }
         }
         let font = FontId::proportional(12.0);
         let lg = rect.left_bottom() + Vec2::new(10.0, -10.0);
@@ -1907,6 +2099,11 @@ impl MapApp {
                         painter.rect_filled(r, CornerRadius::same(1), mcf_color(id));
                     }
                     tx = lg.x + 31.0;
+                }
+                Mark::Tab(c) => {
+                    let r = Rect::from_min_size(Pos2::new(lg.x - 1.0, y - 6.0), Vec2::new(14.0, 12.0));
+                    painter.rect_filled(r, CornerRadius::same(3), kind_chip_bg(Kind::Mutual, dark));
+                    painter.rect_filled(Rect::from_min_size(Pos2::new(lg.x + 1.0, y - 4.0), Vec2::new(4.0, 8.0)), CornerRadius::same(1), c);
                 }
                 Mark::Outline(c) => {
                     let r = Rect::from_min_size(Pos2::new(lg.x - 1.0, y - 6.0), Vec2::new(14.0, 12.0));
