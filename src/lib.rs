@@ -12,3 +12,4 @@ pub mod grid;
 pub mod licence;
 pub mod model;
 pub mod stations;
+pub mod tiles;

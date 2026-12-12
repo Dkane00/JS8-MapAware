@@ -8,7 +8,7 @@ use crate::api::{self, Directed, Event, Heard};
 use crate::grid;
 use rusqlite::{Connection, params};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const KEEP_DAYS: i64 = 7;
 const DAY_MS: i64 = 24 * 3600 * 1000;
@@ -108,11 +108,27 @@ pub struct BandTextRec {
     pub ts: i64,
 }
 
+/// What's in the database, for the Settings window.
+pub struct DbStats {
+    pub path: Option<PathBuf>,
+    pub bytes: u64,
+    /// Heard / message / band-text records (last 7 days).
+    pub records: usize,
+    /// Different callsigns heard in the last 7 days.
+    pub calls: usize,
+    /// Callsigns with a remembered grid (kept forever).
+    pub remembered: usize,
+    pub oldest: Option<i64>,
+}
+
 #[derive(Default)]
 pub struct Model {
     pub my_call: String,
     pub my_grid: String,
     pub my_dial: f64,
+    /// The user typed their callsign and grid in Settings: JS8Call's
+    /// station details no longer change them.
+    pub station_fixed: bool,
     pub connected: bool,
     pub status: String,
     pub spots: Vec<SpotRec>,
@@ -272,6 +288,7 @@ impl Model {
         };
         self.my_call = setting("my_call").unwrap_or_default();
         self.my_grid = setting("my_grid").unwrap_or_default();
+        self.station_fixed = setting("station_fixed").as_deref() == Some("1");
         self.clear_ms = setting("clear_ms").and_then(|v| v.parse().ok()).unwrap_or(0);
         let mut st = db.prepare("SELECT call,grid,how,ts FROM grid_cache")?;
         let rows: Vec<(String, CacheRec)> = st
@@ -297,6 +314,81 @@ impl Model {
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 [key, value],
             );
+        }
+    }
+
+    /// Set our own callsign and grid by hand (`fixed` = keep them even when
+    /// JS8Call reports others), or go back to following JS8Call.
+    pub fn set_station(&mut self, call: &str, grid: &str, fixed: bool) {
+        self.station_fixed = fixed;
+        self.save_setting("station_fixed", if fixed { "1" } else { "0" });
+        if fixed {
+            self.my_call = call.trim().to_ascii_uppercase();
+            self.my_grid = grid::clean_grid(grid);
+            self.save_setting("my_call", &self.my_call.clone());
+            self.save_setting("my_grid", &self.my_grid.clone());
+        }
+        self.generation += 1;
+    }
+
+    /// Forget every station heard (the last 7 days of activity). The
+    /// remembered grids are kept. Stations JS8Call still lists from before
+    /// now are ignored, the same as when JS8Call's own lists are cleared.
+    pub fn clear_activity(&mut self, now: i64) {
+        self.spots.clear();
+        self.directed.clear();
+        self.band_text.clear();
+        self.seen.clear();
+        self.clear_ms = now;
+        self.save_setting("clear_ms", &now.to_string());
+        if let Some(db) = &self.db {
+            let _ = db.execute_batch("DELETE FROM spots; DELETE FROM directed; DELETE FROM band_text; VACUUM;");
+        }
+        self.generation += 1;
+    }
+
+    /// Forget every remembered callsign -> grid.
+    pub fn clear_cache(&mut self) {
+        self.cache.clear();
+        if let Some(db) = &self.db {
+            let _ = db.execute_batch("DELETE FROM grid_cache; VACUUM;");
+        }
+        self.generation += 1;
+    }
+
+    /// How many remembered grids were last heard before `cutoff` (ms).
+    pub fn cache_older_than(&self, cutoff: i64) -> usize {
+        self.cache.values().filter(|r| r.ts < cutoff).count()
+    }
+
+    /// Forget remembered grids last heard before `cutoff` (ms). Returns how
+    /// many were removed.
+    pub fn clear_cache_older_than(&mut self, cutoff: i64) -> usize {
+        let before = self.cache.len();
+        self.cache.retain(|_, r| r.ts >= cutoff);
+        if let Some(db) = &self.db {
+            let _ = db.execute("DELETE FROM grid_cache WHERE ts < ?1", [cutoff]);
+            let _ = db.execute_batch("VACUUM;");
+        }
+        self.generation += 1;
+        before - self.cache.len()
+    }
+
+    /// The database file and how much is in it.
+    pub fn db_stats(&self) -> DbStats {
+        let path = self.db.as_ref().and_then(|d| d.path()).filter(|p| !p.is_empty()).map(PathBuf::from);
+        let bytes = path
+            .as_ref()
+            .map(|p| ["", "-wal"].iter().filter_map(|x| std::fs::metadata(format!("{}{x}", p.display())).ok()).map(|m| m.len()).sum())
+            .unwrap_or(0);
+        let calls: HashSet<&str> = self.spots.iter().map(|s| s.call.as_str()).collect();
+        DbStats {
+            path,
+            bytes,
+            records: self.spots.len() + self.directed.len() + self.band_text.len(),
+            calls: calls.len(),
+            remembered: self.cache.len(),
+            oldest: self.spots.first().map(|s| s.ts),
         }
     }
 
@@ -449,6 +541,7 @@ impl Model {
                     self.add_spot(&h, ts, Source::CallActivity);
                 }
             }
+            Event::MyStation { .. } if self.station_fixed => {}
             Event::MyStation { call, grid } => {
                 if !call.is_empty() && call != self.my_call {
                     self.my_call = call;
@@ -608,6 +701,27 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clears_only_old_remembered_grids() {
+        let mut m = Model::in_memory();
+        m.learn_grid("K1OLD", "FN31", GridHow::Js8Call, 1_000);
+        m.learn_grid("K2NEW", "EM79", GridHow::Js8Call, 5_000);
+        assert_eq!(m.cache_older_than(2_000), 1);
+        assert_eq!(m.clear_cache_older_than(2_000), 1);
+        assert!(m.cache.contains_key("K2NEW") && !m.cache.contains_key("K1OLD"));
+    }
+
+    #[test]
+    fn fixed_station_ignores_js8call() {
+        let mut m = Model::in_memory();
+        m.set_station("w6mzt", "em78dh", true);
+        m.apply(Event::MyStation { call: "N0CALL".into(), grid: "FN31".into() }, 1000);
+        assert_eq!((m.my_call.as_str(), m.my_grid.as_str()), ("W6MZT", "EM78DH"));
+        m.set_station("", "", false);
+        m.apply(Event::MyStation { call: "N0CALL".into(), grid: "FN31".into() }, 2000);
+        assert_eq!((m.my_call.as_str(), m.my_grid.as_str()), ("N0CALL", "FN31"));
+    }
 
     #[test]
     fn snr_text() {

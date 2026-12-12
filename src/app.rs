@@ -7,6 +7,7 @@ use crate::grid;
 use crate::licence::{self, Licences, UpdateState};
 use crate::model::{Model, now_ms};
 use crate::stations::{self, Kind, Loc, StationView};
+use crate::tiles::TileLayer;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Key, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2,
 };
@@ -16,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MIN_ZOOM: f64 = 1.0;
-const MAX_ZOOM: f64 = 14.0;
+const MAX_ZOOM: f64 = 18.0;
 /// Rebuild the station list at least this often, so ages and the time
 /// window stay right even when nothing new is heard.
 const REBUILD_EVERY: Duration = Duration::from_secs(15);
@@ -60,6 +61,12 @@ pub struct Settings {
     pub labels: bool,
     pub lines: bool,
     pub theme: ThemeChoice,
+    /// Draw map tiles from `tile_folder` over the built-in map.
+    pub use_tiles: bool,
+    /// The folder the user chose (MBTiles files or a z/x/y folder).
+    pub tile_folder: Option<PathBuf>,
+    /// Darken tiles a little in the dark theme.
+    pub dim_tiles: bool,
 }
 
 impl Default for Settings {
@@ -74,6 +81,9 @@ impl Default for Settings {
             labels: true,
             lines: true,
             theme: ThemeChoice::Auto,
+            use_tiles: false,
+            tile_folder: None,
+            dim_tiles: true,
         }
     }
 }
@@ -226,7 +236,36 @@ pub struct MapApp {
     lic: Option<Licences>,
     lic_path: PathBuf,
     lic_state: licence::Shared,
+    /// Map tiles (None = built-in map only).
+    tiles: Option<TileLayer>,
+    tile_error: String,
+    /// Folder dialog result: Some(Some(folder)) chosen, Some(None) cancelled.
+    picked: Arc<Mutex<Option<Option<PathBuf>>>>,
+    picking: bool,
+    /// Which Settings windows are open.
+    win_user: bool,
+    win_map: bool,
+    win_lic: bool,
+    win_db: bool,
+    edit_call: String,
+    edit_grid: String,
+    /// A "really clear / delete?" question waiting for an answer.
+    confirm: Option<Confirm>,
+    /// Chosen age for clearing old remembered grids, in days.
+    cache_age_days: i64,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Confirm {
+    Activity,
+    Cache,
+    CacheOlder,
+    Licences,
+}
+
+/// "Clear remembered grids not heard for …" choices, in days.
+const CACHE_AGES: &[(i64, &str)] =
+    &[(91, "3 months"), (182, "6 months"), (365, "1 year"), (548, "1 year 6 months"), (730, "2 years")];
 
 impl MapApp {
     pub fn new(cc: &eframe::CreationContext<'_>, model: Arc<Mutex<Model>>, host: String, port: u16, dump: Option<PathBuf>) -> MapApp {
@@ -234,11 +273,19 @@ impl MapApp {
         let client = Client::start(host, port, model.clone(), Arc::new(move || ctx.request_repaint()), dump);
         let loaded = Settings::load();
         let fit_pending = loaded.is_none();
+        let s = loaded.unwrap_or_default();
+        let (tiles, tile_error) = match &s.tile_folder {
+            Some(f) => match TileLayer::open(f, &cc.egui_ctx) {
+                Ok(t) => (Some(t), String::new()),
+                Err(e) => (None, e),
+            },
+            None => (None, String::new()),
+        };
         MapApp {
             model,
             client,
             base: BaseMap::load(),
-            s: loaded.unwrap_or_default(),
+            s,
             stations: Vec::new(),
             built_gen: u64::MAX,
             built_at: Instant::now(),
@@ -261,6 +308,18 @@ impl MapApp {
             lic: Licences::open(&licence::default_path()),
             lic_path: licence::default_path(),
             lic_state: Arc::new(Mutex::new(UpdateState::Idle)),
+            tiles,
+            tile_error,
+            picked: Arc::new(Mutex::new(None)),
+            picking: false,
+            win_user: false,
+            win_map: false,
+            win_lic: false,
+            win_db: false,
+            edit_call: String::new(),
+            edit_grid: String::new(),
+            confirm: None,
+            cache_age_days: 365,
         }
     }
 
@@ -368,6 +427,19 @@ impl MapApp {
         self.s.zoom = (sx.min(sy) / 256.0).log2().clamp(MIN_ZOOM, 9.0);
     }
 
+    /// The "US" view: the lower 48 states, as David set it up on a
+    /// 1280-pixel-wide map (zoom 4.83). Fitted to the map's width, so the
+    /// same stretch of country shows at any window size.
+    fn show_us(&mut self) {
+        const US_CX: f64 = 0.2333393499587873;
+        const US_CY: f64 = 0.3824740442636478;
+        const US_HALF_W: f64 = 0.0881396303114034; // half the view's width, in world units
+        self.s.cx = US_CX;
+        self.s.cy = US_CY;
+        let w = (self.map_rect.width() as f64).max(100.0);
+        self.s.zoom = (w / (2.0 * US_HALF_W * 256.0)).log2().clamp(MIN_ZOOM, MAX_ZOOM);
+    }
+
     fn center_on(&mut self, call: &str) {
         if let Some((x, y)) = self.stations.iter().find(|p| p.st.call == call).and_then(|p| p.world) {
             self.s.cx = x;
@@ -404,6 +476,9 @@ impl MapApp {
         let center = self.map_rect.center();
         if pressed(Key::F) {
             self.fit_all();
+        }
+        if pressed(Key::U) {
+            self.show_us();
         }
         if pressed(Key::R) {
             self.client.refresh();
@@ -465,10 +540,12 @@ impl MapApp {
             ui.painter().circle_filled(r.center(), 7.0, dot);
             ui.interact(r, egui::Id::new("conn_dot"), Sense::hover()).on_hover_text(tip);
             let me = if self.my_call.is_empty() { "—".to_string() } else { format!("{} {}", self.my_call, self.my_grid) };
-            ui.label(RichText::new(me).strong().size(18.0).color(MY_COLOR));
-            if self.my_dial > 0.0 {
-                ui.label(format!("{:.3} MHz", self.my_dial / 1e6));
-            }
+            let tip = if self.my_dial > 0.0 {
+                format!("JS8Call is on {:.3} MHz — only stations on this band are shown.", self.my_dial / 1e6)
+            } else {
+                "Your callsign and grid (Settings → User Info).".to_string()
+            };
+            ui.label(RichText::new(me).strong().size(18.0).color(MY_COLOR)).on_hover_text(tip);
             ui.separator();
 
             let count = |f: Filter| self.stations.iter().filter(|p| match f {
@@ -515,22 +592,12 @@ impl MapApp {
             if ui.button("Fit").on_hover_text("Show every station (F)").clicked() {
                 self.fit_all();
             }
+            if ui.button("US").on_hover_text("Show the United States (U)").clicked() {
+                self.show_us();
+            }
             ui.toggle_value(&mut self.s.labels, "Labels").on_hover_text("Callsign labels (L)");
             ui.toggle_value(&mut self.s.lines, "Lines").on_hover_text("Lines from you to mutual stations");
-            egui::ComboBox::from_id_salt("theme")
-                .selected_text(match self.s.theme {
-                    ThemeChoice::Auto => "Auto",
-                    ThemeChoice::Dark => "Dark",
-                    ThemeChoice::Light => "Light",
-                })
-                .width(80.0)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.s.theme, ThemeChoice::Auto, "Auto (system)");
-                    ui.selectable_value(&mut self.s.theme, ThemeChoice::Dark, "Dark");
-                    ui.selectable_value(&mut self.s.theme, ThemeChoice::Light, "Light");
-                })
-                .response
-                .on_hover_text("Map and window colours (D switches dark/light)");
+            self.settings_menu(ui);
         });
     }
 
@@ -554,13 +621,357 @@ impl MapApp {
         });
     }
 
-    /// Licence data: what's loaded, and the Download / Update button.
+    /// The Settings menu: each item opens its own small window.
+    fn settings_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("Settings", |ui| {
+            ui.set_min_width(200.0);
+            if ui.button("User Info…").on_hover_text("Your callsign and grid").clicked() {
+                self.open_user_info();
+                ui.close();
+            }
+            if ui.button("Map & Colours…").on_hover_text("Built-in map or map tiles, tile folder, dark / light").clicked() {
+                self.win_map = true;
+                ui.close();
+            }
+            if ui.button("Callsign Lookup…").on_hover_text("FCC / ISED licence data for stations that never sent a grid").clicked() {
+                self.win_lic = true;
+                ui.close();
+            }
+            if ui.button("Database…").on_hover_text("What's stored, and clearing it").clicked() {
+                self.win_db = true;
+                self.confirm = None;
+                ui.close();
+            }
+        });
+    }
+
+    fn open_user_info(&mut self) {
+        if !self.win_user {
+            self.edit_call = self.my_call.clone();
+            self.edit_grid = self.my_grid.clone();
+        }
+        self.win_user = true;
+    }
+
+    /// Draw the open Settings windows.
+    fn settings_windows(&mut self, ctx: &egui::Context) {
+        let x = self.map_rect.right() - 480.0;
+        let y = self.map_rect.top() + 10.0;
+        self.settings_window(ctx, "User Info", |m| &mut m.win_user, Pos2::new(x, y), Self::station_section);
+        self.settings_window(ctx, "Map & Colours", |m| &mut m.win_map, Pos2::new(x - 40.0, y + 40.0), Self::map_section);
+        self.settings_window(ctx, "Callsign Lookup", |m| &mut m.win_lic, Pos2::new(x - 80.0, y + 80.0), Self::licence_section);
+        self.settings_window(ctx, "Database", |m| &mut m.win_db, Pos2::new(x - 120.0, y + 120.0), Self::database_section);
+    }
+
+    fn settings_window(
+        &mut self,
+        ctx: &egui::Context,
+        title: &str,
+        flag: fn(&mut MapApp) -> &mut bool,
+        pos: Pos2,
+        body: fn(&mut MapApp, &mut egui::Ui),
+    ) {
+        if !*flag(self) {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new(title)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_pos(pos)
+            .show(ctx, |ui| {
+                ui.set_width(440.0);
+                body(self, ui);
+            });
+        if !open {
+            *flag(self) = false;
+        }
+    }
+
+    fn heading(ui: &mut egui::Ui, text: &str) {
+        ui.add_space(4.0);
+        ui.label(RichText::new(text).strong().size(16.0));
+    }
+
+    fn station_section(&mut self, ui: &mut egui::Ui) {
+        let fixed = self.model.lock().unwrap().station_fixed;
+        let mut follow = !fixed;
+        if ui
+            .checkbox(&mut follow, "Use the callsign and grid from JS8Call")
+            .on_hover_text("Untick to type your own, for example when JS8Call's grid is only 4 characters or JS8Call isn't running.")
+            .changed()
+        {
+            if follow {
+                self.model.lock().unwrap().set_station("", "", false);
+                self.client.refresh();
+            } else {
+                let (c, g) = (self.edit_call.clone(), self.edit_grid.clone());
+                self.model.lock().unwrap().set_station(&c, &g, true);
+            }
+            self.built_gen = u64::MAX;
+        }
+        egui::Grid::new("station").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            ui.label("Callsign");
+            if follow {
+                ui.label(if self.my_call.is_empty() { "— (waiting for JS8Call)" } else { &self.my_call });
+            } else {
+                ui.add(egui::TextEdit::singleline(&mut self.edit_call).desired_width(140.0));
+            }
+            ui.end_row();
+            ui.label("Grid");
+            if follow {
+                ui.label(if self.my_grid.is_empty() { "—" } else { &self.my_grid });
+            } else {
+                ui.add(egui::TextEdit::singleline(&mut self.edit_grid).desired_width(140.0).hint_text("e.g. EM78DH"));
+            }
+            ui.end_row();
+        });
+        if !follow {
+            let grid_ok = self.edit_grid.trim().is_empty() || !grid::clean_grid(&self.edit_grid).is_empty();
+            let call_ok = !self.edit_call.trim().is_empty();
+            if !grid_ok {
+                ui.label(RichText::new("That isn't a 4- or 6-character Maidenhead grid.").small().color(Color32::from_rgb(0xe8, 0x40, 0x60)));
+            }
+            let changed = self.edit_call.trim().to_ascii_uppercase() != self.my_call || grid::clean_grid(&self.edit_grid) != self.my_grid;
+            if ui.add_enabled(grid_ok && call_ok && changed, egui::Button::new("Save")).clicked() {
+                let (c, g) = (self.edit_call.clone(), self.edit_grid.clone());
+                let mut m = self.model.lock().unwrap();
+                m.set_station(&c, &g, true);
+                self.edit_call = m.my_call.clone();
+                self.edit_grid = m.my_grid.clone();
+                drop(m);
+                self.built_gen = u64::MAX;
+            }
+        }
+    }
+
+    fn map_section(&mut self, ui: &mut egui::Ui) {
+        ui.radio_value(&mut self.s.use_tiles, false, "Built-in map");
+        let label = match &self.tiles {
+            Some(t) => format!("Map tiles — {}", t.info.name),
+            None => "Map tiles (choose a folder first)".into(),
+        };
+        ui.add_enabled_ui(self.tiles.is_some(), |ui| {
+            ui.radio_value(&mut self.s.use_tiles, true, label);
+        });
+        if let Some(t) = &self.tiles {
+            ui.label(RichText::new(format!("{}, zoom {}–{}\n{}", t.info.what, t.info.min_z, t.info.max_z, t.folder.display())).small().weak());
+        }
+        if !self.tile_error.is_empty() {
+            ui.label(RichText::new(&self.tile_error).small().color(Color32::from_rgb(0xe8, 0x40, 0x60)));
+        }
+        let choose = if self.picking { "Choosing…" } else { "Choose tile folder…" };
+        if ui
+            .add_enabled(!self.picking, egui::Button::new(choose))
+            .on_hover_text("A folder of .mbtiles files (like SitRepMapper's), or a z/x/y tile folder")
+            .clicked()
+        {
+            self.pick_folder(ui.ctx().clone());
+        }
+        ui.checkbox(&mut self.s.dim_tiles, "Darken tiles in the dark theme");
+        if let Some(t) = &self.tiles
+            && !t.info.credit.is_empty()
+        {
+            ui.label(RichText::new("Tile credits").small().strong());
+            ui.add(egui::Label::new(RichText::new(&t.info.credit).small().weak()).wrap());
+        }
+        Self::heading(ui, "Colours");
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut self.s.theme, ThemeChoice::Auto, "Auto (system)");
+            ui.radio_value(&mut self.s.theme, ThemeChoice::Dark, "Dark");
+            ui.radio_value(&mut self.s.theme, ThemeChoice::Light, "Light");
+        });
+        ui.label(RichText::new("The D key switches between dark and light.").small().weak());
+    }
+
+    /// Ask "are you sure?" under a button. Returns true when confirmed.
+    fn confirm_row(&mut self, ui: &mut egui::Ui, which: Confirm, question: &str) -> bool {
+        if self.confirm != Some(which) {
+            return false;
+        }
+        let mut yes = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(question).color(Color32::from_rgb(0xe8, 0x40, 0x60)));
+            if ui.button("Yes").clicked() {
+                yes = true;
+                self.confirm = None;
+            }
+            if ui.button("Cancel").clicked() {
+                self.confirm = None;
+            }
+        });
+        yes
+    }
+
+    fn licence_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            RichText::new("Places US and Canadian stations that never sent a grid at their licence address. Used only after JS8Call and the remembered grids.")
+                .small()
+                .weak(),
+        );
+        let state = self.lic_state.lock().unwrap().clone();
+        let running = matches!(state, UpdateState::Running(_));
+        match &self.lic {
+            Some(l) => {
+                let i = &l.info;
+                let size = std::fs::metadata(&self.lic_path).map(|m| m.len()).unwrap_or(0);
+                egui::Grid::new("lic").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+                    ui.label("FCC (US)");
+                    ui.label(format!("{} calls, file of {}", i.fcc_count, i.fcc_date));
+                    ui.end_row();
+                    ui.label("ISED (Canada)");
+                    ui.label(format!("{} calls, file of {}", i.ised_count, i.ised_date));
+                    ui.end_row();
+                    ui.label("Stored");
+                    ui.label(format!("{} — {}", mb(size), self.lic_path.display()));
+                    ui.end_row();
+                });
+                ui.label(RichText::new("The FCC renews its file every Sunday; it's only downloaded when you ask.").small().weak());
+            }
+            None => {
+                ui.label("Not downloaded.");
+            }
+        }
+        match &state {
+            UpdateState::Running(text) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(text);
+                });
+            }
+            UpdateState::Failed(e) => {
+                ui.label(RichText::new(format!("Last update failed: {e}")).color(Color32::from_rgb(0xe8, 0x40, 0x60)));
+            }
+            _ => {}
+        }
+        ui.horizontal(|ui| {
+            let what = if self.lic.is_some() { "Update now (≈200 MB download)" } else { "Download (≈200 MB)" };
+            if ui.add_enabled(!running, egui::Button::new(what)).clicked() {
+                self.start_licence_update(ui.ctx().clone());
+            }
+            if self.lic.is_some() && ui.add_enabled(!running, egui::Button::new("Delete…")).clicked() {
+                self.confirm = Some(Confirm::Licences);
+            }
+        });
+        if self.confirm_row(ui, Confirm::Licences, "Delete the licence data?") {
+            self.lic = None;
+            let _ = std::fs::remove_file(&self.lic_path);
+            self.built_gen = u64::MAX;
+        }
+    }
+
+    fn database_section(&mut self, ui: &mut egui::Ui) {
+        let st = self.model.lock().unwrap().db_stats();
+        egui::Grid::new("db").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+            ui.label("Heard");
+            let since = st.oldest.map(|t| format!(", since {}", utc(t))).unwrap_or_default();
+            ui.label(format!("{} stations, {} records (kept {} days{since})", st.calls, st.records, crate::model::KEEP_DAYS));
+            ui.end_row();
+            ui.label("Remembered grids");
+            ui.label(format!("{} callsigns (kept for good)", st.remembered));
+            ui.end_row();
+            ui.label("Stored");
+            match &st.path {
+                Some(p) => ui.label(format!("{} — {}", mb(st.bytes), p.display())),
+                None => ui.label("in memory only"),
+            };
+            ui.end_row();
+        });
+        ui.horizontal(|ui| {
+            if ui.button("Clear heard stations…").on_hover_text("Forget the last 7 days of activity. Remembered grids stay.").clicked() {
+                self.confirm = Some(Confirm::Activity);
+            }
+            if ui.button("Clear all remembered grids…").on_hover_text("Forget every callsign's remembered grid.").clicked() {
+                self.confirm = Some(Confirm::Cache);
+            }
+        });
+        if self.confirm_row(ui, Confirm::Activity, "Forget every station heard?") {
+            self.model.lock().unwrap().clear_activity(now_ms());
+            self.selected = None;
+            self.built_gen = u64::MAX;
+        }
+        if self.confirm_row(ui, Confirm::Cache, "Forget every remembered grid?") {
+            self.model.lock().unwrap().clear_cache();
+            self.built_gen = u64::MAX;
+        }
+        ui.add_space(6.0);
+        ui.label(RichText::new("Clear old remembered grids").strong());
+        let cutoff = now_ms() - self.cache_age_days * 24 * 3600 * 1000;
+        let old = self.model.lock().unwrap().cache_older_than(cutoff);
+        ui.horizontal(|ui| {
+            ui.label("Not heard for");
+            let name = CACHE_AGES.iter().find(|a| a.0 == self.cache_age_days).map(|a| a.1).unwrap_or("?");
+            egui::ComboBox::from_id_salt("cache_age").selected_text(name).width(150.0).show_ui(ui, |ui| {
+                for (d, n) in CACHE_AGES {
+                    if ui.selectable_value(&mut self.cache_age_days, *d, *n).clicked() {
+                        self.confirm = None;
+                    }
+                }
+            });
+            ui.label(format!("{old} callsign{}", if old == 1 { "" } else { "s" }));
+            if ui.add_enabled(old > 0, egui::Button::new("Clear…")).clicked() {
+                self.confirm = Some(Confirm::CacheOlder);
+            }
+        });
+        let q = format!("Forget {old} remembered grid{}?", if old == 1 { "" } else { "s" });
+        if self.confirm_row(ui, Confirm::CacheOlder, &q) {
+            let n = self.model.lock().unwrap().clear_cache_older_than(cutoff);
+            self.model.lock().unwrap().status = format!("Forgot {n} remembered grids not heard for {}", CACHE_AGES.iter().find(|a| a.0 == self.cache_age_days).map(|a| a.1).unwrap_or(""));
+            self.built_gen = u64::MAX;
+        }
+        ui.add_space(6.0);
+        let folder = st.path.as_ref().and_then(|p| p.parent().map(PathBuf::from));
+        if let Some(dir) = folder
+            && ui.button("Open data folder").clicked()
+        {
+            open_folder(&dir);
+        }
+    }
+
+    fn start_licence_update(&mut self, ctx: egui::Context) {
+        *self.lic_state.lock().unwrap() = UpdateState::Running("Starting download…".into());
+        licence::start_update(self.lic_path.clone(), self.lic_state.clone(), move || ctx.request_repaint());
+    }
+
+    /// Open the system's folder dialog without blocking the map.
+    fn pick_folder(&mut self, ctx: egui::Context) {
+        self.picking = true;
+        let start = self.s.tile_folder.clone().or_else(dirs::document_dir).or_else(dirs::home_dir);
+        let out = self.picked.clone();
+        std::thread::spawn(move || {
+            let mut d = rfd::FileDialog::new().set_title("Choose a map tile folder");
+            if let Some(dir) = start {
+                d = d.set_directory(dir);
+            }
+            let r = d.pick_folder();
+            *out.lock().unwrap() = Some(r);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Take in a folder chosen in the dialog.
+    fn check_picked(&mut self, ctx: &egui::Context) {
+        let Some(r) = self.picked.lock().unwrap().take() else { return };
+        self.picking = false;
+        let Some(folder) = r else { return };
+        match TileLayer::open(&folder, ctx) {
+            Ok(t) => {
+                self.model.lock().unwrap().status = format!("Map tiles: {} ({}, zoom {}–{})", t.info.name, t.info.what, t.info.min_z, t.info.max_z);
+                self.tiles = Some(t);
+                self.tile_error.clear();
+                self.s.tile_folder = Some(folder);
+                self.s.use_tiles = true;
+                self.s.save();
+            }
+            Err(e) => self.tile_error = e,
+        }
+    }
+
+    /// Licence data in the bottom bar: progress while downloading, else
+    /// the file dates (Settings has the buttons).
     fn licence_status(&mut self, ui: &mut egui::Ui) {
         let state = self.lic_state.lock().unwrap().clone();
-        let start = |me: &mut MapApp, ctx: egui::Context| {
-            *me.lic_state.lock().unwrap() = UpdateState::Running("Starting download…".into());
-            licence::start_update(me.lic_path.clone(), me.lic_state.clone(), move || ctx.request_repaint());
-        };
         match state {
             UpdateState::Running(text) => {
                 ui.spinner();
@@ -569,32 +980,73 @@ impl MapApp {
             }
             UpdateState::Failed(e) => {
                 ui.label(RichText::new(format!("Licence update failed: {e}")).small().color(Color32::from_rgb(0xe8, 0x40, 0x60)));
-                if ui.small_button("Try again").clicked() {
-                    start(self, ui.ctx().clone());
+            }
+            _ => {
+                let text = match &self.lic {
+                    Some(l) => format!("Licences: FCC {} · ISED {}", l.info.fcc_date, l.info.ised_date),
+                    None => "No licence data (Settings)".into(),
+                };
+                if ui.add(egui::Label::new(RichText::new(text).small()).sense(Sense::click())).on_hover_text("Open Callsign Lookup").clicked() {
+                    self.win_lic = true;
                 }
             }
-            _ => match &self.lic {
-                Some(l) => {
-                    let i = &l.info;
-                    ui.label(RichText::new(format!("Licences: FCC {} · ISED {}", i.fcc_date, i.ised_date)).small()).on_hover_text(format!(
-                        "{} US and {} Canadian calls. Used only for stations that never sent a grid.\nThe FCC file is renewed every Sunday.",
-                        i.fcc_count, i.ised_count
-                    ));
-                    if ui.small_button("Update").on_hover_text("Download the latest FCC and ISED licence files (about 200 MB)").clicked() {
-                        start(self, ui.ctx().clone());
-                    }
-                }
-                None => {
-                    if ui
-                        .small_button("Download licence data (≈200 MB)")
-                        .on_hover_text("Places US and Canadian stations that never sent a grid at their licence address.\nDownloads the FCC and ISED amateur licence files once; updates only when you ask.")
-                        .clicked()
-                    {
-                        start(self, ui.ctx().clone());
-                    }
-                }
-            },
+        }}
+
+    /// Draw the tiles on screen. Where a tile isn't read yet (or the files
+    /// have none at this zoom), the nearest lower-zoom tile is scaled up.
+    /// Returns the screen areas covered.
+    fn draw_tiles(&mut self, painter: &egui::Painter, dark: bool) -> Vec<Rect> {
+        let mut covered = Vec::new();
+        if !self.s.use_tiles {
+            return covered;
         }
+        let vb = self.view_bbox();
+        let (zoom, rect) = (self.s.zoom, self.map_rect);
+        let tint = if dark && self.s.dim_tiles { Color32::from_gray(175) } else { Color32::WHITE };
+        let screen = |me: &MapApp, wx: f64, wy: f64| me.to_screen(wx, wy);
+        let Some(layer) = self.tiles.as_mut() else { return covered };
+        let (min_z, max_z) = (layer.info.min_z as i32, layer.info.max_z as i32);
+        if zoom < min_z as f64 - 2.0 {
+            return covered; // far too zoomed out for these tiles
+        }
+        layer.begin_frame();
+        let z = (zoom.round() as i32).clamp(min_z, max_z);
+        let n = 1i64 << z;
+        let cell = |v: f32| ((v as f64) * n as f64).floor() as i64;
+        let (x0, x1) = (cell(vb[0]).max(0), cell(vb[2]).min(n - 1));
+        let (y0, y1) = (cell(vb[1]).max(0), cell(vb[3]).min(n - 1));
+        if x1 < x0 || y1 < y0 || (x1 - x0 + 1) * (y1 - y0 + 1) > 400 {
+            return covered;
+        }
+        let mut draws: Vec<(egui::TextureId, Rect, Rect)> = Vec::new();
+        let mut boxes: Vec<(i64, i64, Rect)> = Vec::new();
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let a = screen(self, x as f64 / n as f64, y as f64 / n as f64);
+                let b = screen(self, (x + 1) as f64 / n as f64, (y + 1) as f64 / n as f64);
+                boxes.push((x, y, Rect::from_min_max(a, b)));
+            }
+        }
+        let layer = self.tiles.as_mut().unwrap();
+        for (x, y, r) in boxes {
+            for up in 0..=(z - min_z) {
+                let pz = z - up;
+                let (px, py) = (x >> up, y >> up);
+                // Being read, or no such tile: try the lower-zoom tile under it.
+                if let Some(Some(tex)) = layer.get((pz as u8, px as u32, py as u32), true) {
+                    let size = 1.0 / (1i64 << up) as f32;
+                    let u = (x - (px << up)) as f32 * size;
+                    let v = (y - (py << up)) as f32 * size;
+                    draws.push((tex.id(), r, Rect::from_min_size(Pos2::new(u, v), Vec2::splat(size))));
+                    covered.push(r.intersect(rect));
+                    break;
+                }
+            }
+        }
+        for (id, r, uv) in draws {
+            painter.image(id, r, uv, tint);
+        }
+        covered
     }
 
     fn draw_map(&mut self, ui: &mut egui::Ui) {
@@ -691,7 +1143,11 @@ impl MapApp {
         }
         painter.extend(shapes);
 
-        // ── Names: countries, then towns ──
+        // ── Map tiles, over the built-in map ──
+        let tile_rects = self.draw_tiles(&painter, dark);
+        let in_tiles = |p: Pos2| tile_rects.iter().any(|r| r.contains(p));
+
+        // ── Names: countries, then towns (the tiles have their own) ──
         let zoom = self.s.zoom as f32;
         let mut taken: Vec<Rect> = Vec::new();
         let free = |taken: &Vec<Rect>, r: Rect| !taken.iter().any(|t| t.intersects(r));
@@ -699,7 +1155,7 @@ impl MapApp {
             let font = FontId::proportional(if zoom < 4.0 { 11.0 } else { 13.0 });
             for l in self.base.countries.iter().filter(|l| l.min_zoom <= zoom + 0.5) {
                 let p = tf(l.pos);
-                if !rect.contains(p) {
+                if !rect.contains(p) || in_tiles(p) {
                     continue;
                 }
                 let g = painter.layout_no_wrap(l.name.to_uppercase(), font.clone(), pal.country_text);
@@ -717,7 +1173,7 @@ impl MapApp {
                 break;
             }
             let p = tf(l.pos);
-            if !rect.contains(p) {
+            if !rect.contains(p) || in_tiles(p) {
                 continue;
             }
             let g = painter.layout_no_wrap(l.name.clone(), place_font.clone(), pal.place_text);
@@ -823,6 +1279,9 @@ impl MapApp {
             (kind_color(Kind::Heard, dark), "I hear"),
             (kind_color(Kind::Mutual, dark), "Mutual"),
         ];
+        // A backing panel keeps the legend readable over map tiles.
+        let panel = Rect::from_min_max(Pos2::new(lg.x - 6.0, lg.y - 70.0), Pos2::new(lg.x + 222.0, lg.y + 8.0));
+        painter.rect_filled(panel, CornerRadius::same(5), pal.ocean.gamma_multiply(0.85));
         let mut y = lg.y - 60.0;
         for (col, name) in items {
             painter.circle_filled(Pos2::new(lg.x + 6.0, y), 5.0, col);
@@ -971,6 +1430,22 @@ fn nearest(hits: &[(Pos2, String)], p: Pos2, max: f32) -> Option<(Pos2, String)>
         .map(|(_, pos, c)| (pos, c.clone()))
 }
 
+fn mb(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / 1e6)
+}
+
+/// Show a folder in the system's file manager.
+fn open_folder(dir: &std::path::Path) {
+    let cmd = if cfg!(target_os = "windows") {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(cmd).arg(dir).spawn();
+}
+
 /// A fixed spot inside a 4-character grid square, picked from the callsign.
 fn jitter(call: &str, lat: f64, lon: f64) -> (f64, f64) {
     let mut h: u64 = 1469598103934665603;
@@ -993,6 +1468,7 @@ impl eframe::App for MapApp {
                 self.model.lock().unwrap().status = m;
             }
         }
+        self.check_picked(ctx);
         self.apply_theme(ctx);
         self.rebuild_if_needed();
         self.keys(ctx);
@@ -1006,6 +1482,7 @@ impl eframe::App for MapApp {
         egui::CentralPanel::no_frame().show(ui, |ui| self.draw_map(ui));
         let ctx = ui.ctx().clone();
         self.popup(&ctx);
+        self.settings_windows(&ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

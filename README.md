@@ -25,16 +25,22 @@ See [NOTICE.md](NOTICE.md).
      with a different grid;
   3. **its licence address** — FCC (US, by ZIP code) or ISED (Canada, by
      postal area). Drawn as a hollow ring, since it is only approximate.
-- Next: added map tiles (MBTiles).
+- **Phase 3, map tiles (done):** choose any tile folder from the **Map**
+  menu (top right). A folder of `.mbtiles` files (like SitRepMapper's) loads
+  them all, tried in name order, so an overview file and detail files work
+  together; a folder without them is read as `z/x/y.png` / `.jpg` tiles.
+  Missing zoom levels are filled by scaling up the nearest lower-zoom tile.
+  The folder is remembered; switch back to the built-in map any time.
+- Next: traffic (StatReps, forms, QSO lines, message log).
 
 ## Licence data
 
-Click **Download licence data** in the bottom bar (or run
+Open **Settings → Callsign Lookup…** and click **Download** (or run
 `js8-mapaware --update-licences`). It downloads about 200 MB — the FCC and
 ISED amateur licence files and the GeoNames ZIP / postal code lists — builds
 `~/.local/share/JS8-MapAware/licences.db` (about 50 MB, only active
 licences) and deletes the downloads. It never updates by itself: click
-**Update** when you want newer data (the FCC file is renewed every Sunday).
+**Update now** when you want newer data (the FCC file is renewed every Sunday).
 
 ## Using the map
 
@@ -44,6 +50,7 @@ details. Colours follow the system light/dark setting unless you pick one.
 | Key | Action |
 |---|---|
 | `F` | Fit all stations |
+| `U` | Show the United States (the **US** button) |
 | `R` | Ask JS8Call for fresh station lists |
 | `/` | Jump to the Find box (Enter centres on the station) |
 | `L` | Labels on / off |
@@ -52,8 +59,23 @@ details. Colours follow the system light/dark setting unless you pick one.
 | `+` / `-` | Zoom in / out |
 | `Esc` | Close the popup, clear Find |
 
-Settings (view, filter, time window, theme) are saved in
-`~/.config/JS8-MapAware/settings.json`.
+The **Settings** menu opens a small window for each group:
+
+- **User Info…** — your callsign and grid. By default they come from
+  JS8Call; untick *Use the callsign and grid from JS8Call* to type your own.
+- **Map & Colours…** — built-in map or map tiles, the tile folder, darker
+  tiles in the dark theme, and Auto / Dark / Light colours.
+- **Callsign Lookup…** — download, update or delete the FCC / ISED data.
+- **Database…** — how much is stored, clear the heard stations or the
+  remembered grids (all of them, or only those not heard for 3 months,
+  6 months, 1 year, 1 year 6 months or 2 years), and open the data folder.
+
+Hover over your callsign to see JS8Call's frequency: only stations on that
+band are shown.
+
+Window settings (view, filter, time window, theme, tile folder) are saved in
+`~/.config/JS8-MapAware/settings.json`; your callsign and grid are kept in
+the database.
 
 ## JS8Call settings
 
