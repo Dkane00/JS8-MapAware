@@ -27,20 +27,34 @@ pub fn clean_name(s: &str) -> Option<String> {
 }
 
 /// JS8Call's settings files (JS8Call.ini, "JS8Call - subspace.ini" …),
-/// newest first.
+/// newest first. Linux keeps them in ~/.config; Windows in a JS8Call
+/// folder under AppData\Local, so folders named JS8Call* are looked in too.
 fn ini_files() -> Vec<PathBuf> {
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-    for dir in [dirs::config_dir(), dirs::data_local_dir()].into_iter().flatten() {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+    let mut dirs_to_read: Vec<PathBuf> = [dirs::config_dir(), dirs::data_local_dir()].into_iter().flatten().collect();
+    let mut i = 0;
+    while i < dirs_to_read.len() {
+        let top = i < 2;
+        let Ok(rd) = std::fs::read_dir(&dirs_to_read[i]) else {
+            i += 1;
+            continue;
+        };
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with("JS8Call") && name.ends_with(".ini") {
+            if !name.starts_with("JS8Call") {
+                continue;
+            }
+            if name.ends_with(".ini") {
                 let t = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
                 files.push((t, e.path()));
+            } else if top && e.file_type().is_ok_and(|t| t.is_dir()) {
+                dirs_to_read.push(e.path());
             }
         }
+        i += 1;
     }
     files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.dedup_by(|a, b| a.1 == b.1);
     files.into_iter().map(|(_, p)| p).collect()
 }
 

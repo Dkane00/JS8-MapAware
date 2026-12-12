@@ -7,45 +7,94 @@ A native Rust rebuild of the features of
 [JS8Map Spotter](https://github.com/HamRadioMadeSimple/JS8MapSpotter) by KW3KW.
 See [NOTICE.md](NOTICE.md).
 
-## Status
+![JS8-MapAware main window (made-up test callsigns)](docs/screenshot.png)
 
-- **Phase 1 (done):** connects to JS8Call, keeps 7 days of stations, and works
-  out heard / mutual / heard via heartbeat with SNR both ways.
-- **Phase 2 (done, first version):** the map window. Built-in offline world map
-  (Natural Earth), station dots colored like Spotter's (blue = I hear,
-  orange = mutual, gold ring = heard via heartbeat), callsign labels that grow
-  with zoom, lines from you to mutual stations, and a popup per station with
-  SNR both ways, distance and bearing, frequency, times and recent messages.
-  Stations with no grid are listed under the map.
-- **Station locations (done):** each station is placed by, in order:
-  1. **the grid JS8Call gives** (its GRID field: heartbeats, CQs, GRID
-     messages), then a grid the station sent in a message;
-  2. **the callsign cache** — every grid heard is remembered for good
-     (`grid_cache` table); an entry only changes when that station is heard
-     with a different grid;
-  3. **its licence address** — FCC (US, by ZIP code) or ISED (Canada, by
-     postal area). Drawn as a hollow ring, since it is only approximate.
-- **Phase 3, map tiles (done):** choose any tile folder from the **Map**
-  menu (top right). A folder of `.mbtiles` files (like SitRepMapper's) loads
-  them all, tried in name order, so an overview file and detail files work
-  together; a folder without them is read as `z/x/y.png` / `.jpg` tiles.
-  Missing zoom levels are filled by scaling up the nearest lower-zoom tile.
-  The folder is remembered; switch back to the built-in map any time.
-- Phase 4 (started): StatRep diamonds, MCForms (badge + decoded form window), QSO lines between other stations, message log, group colors and group filter. Phase 4 done.
+- Blue = you hear them, orange = they hear you too, gold ring = heard via heartbeat
+- Diamonds for stations that sent a CommStat StatRep; numbered badges for MCForms
+  (click to read the decoded form)
+- Pink outline and dashed line for stations working each other
+- Color tabs for the JS8Call groups (@MAGNET, @AMRRON…) each station sends to
+- A searchable message log of everything heard
+- Built-in offline world map, or your own map tiles (MBTiles or z/x/y folders)
+- Places stations that never send a grid at their FCC / ISED licence address
+
+## Install
+
+There are no ready-made downloads yet, so JS8-MapAware is built from source.
+That takes one-time setup and a few minutes of compiling.
+
+### Linux (Debian, Ubuntu, Linux Mint, Pop!_OS…)
+
+1. Install the build tools and git:
+
+   ```sh
+   sudo apt install build-essential git curl
+   ```
+
+2. Install Rust (answer **1** for the default install), then open a new terminal:
+
+   ```sh
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+   ```
+
+3. Download and build JS8-MapAware (the build takes a few minutes the first time):
+
+   ```sh
+   git clone https://github.com/Dkane00/JS8-MapAware.git
+   cd JS8-MapAware
+   cargo build --release
+   ```
+
+4. Install it for your user (no sudo needed):
+
+   ```sh
+   tools/install-linux.sh --desktop
+   ```
+
+   This copies the program to `~/.local/bin/js8-mapaware`, adds
+   **JS8-MapAware** to the menu (Ham Radio / Internet) and, with `--desktop`,
+   puts an icon on the desktop.
+
+**To update:** in the `JS8-MapAware` folder run `git pull`, `cargo build --release`
+and `tools/install-linux.sh` again.
+**To remove:** `tools/install-linux.sh --uninstall` (your settings and data are kept).
+
+### Windows 10 / 11
+
+> Not yet tested on Windows. The program uses nothing Linux-only, so it
+> should build and run, but please report how it goes.
+
+1. Install **Rust** from <https://rustup.rs> (run `rustup-init.exe`). When it
+   asks, let it install the **Visual Studio C++ Build Tools**; it needs them.
+2. Install **Git** from <https://git-scm.com/download/win>.
+3. Open **Command Prompt** and run:
+
+   ```bat
+   git clone https://github.com/Dkane00/JS8-MapAware.git
+   cd JS8-MapAware
+   cargo build --release
+   ```
+
+4. The program is `target\release\js8-mapaware.exe`. Double-click it to start,
+   or right-click it and choose **Send to > Desktop (create shortcut)**.
+
+Settings and data are kept in `AppData\Roaming\JS8-MapAware` in your user folder.
+
+**To update:** `git pull` and `cargo build --release` again in the same folder.
+
+### Then set up JS8Call
+
+File > Settings > Reporting: tick *Enable TCP Server API* and *Accept TCP
+Requests*, port 2442, and allow enough *TCP Max Connections* for every program
+that connects (JS8-MapAware takes one).
+
+Start JS8Call, then JS8-MapAware. The dot at the top left turns green when it
+is connected.
 
 ## User manual
 
 [docs/JS8-MapAware-User-Manual.pdf](docs/JS8-MapAware-User-Manual.pdf) (20 pages,
 with screenshots).
-
-## Licence data
-
-Open **Settings → Callsign Lookup…** and click **Download** (or run
-`js8-mapaware --update-licences`). It downloads about 200 MB — the FCC and
-ISED amateur licence files and the GeoNames ZIP / postal code lists — builds
-`~/.local/share/JS8-MapAware/licences.db` (about 50 MB, only active
-licences) and deletes the downloads. It never updates by itself: click
-**Update now** when you want newer data (the FCC file is renewed every Sunday).
 
 ## Using the map
 
@@ -133,42 +182,29 @@ Window settings (view, filter, time window, theme, tile folder) are saved in
 `~/.config/JS8-MapAware/settings.json`; your callsign and grid are kept in
 the database.
 
-## JS8Call settings
+## Licence data
 
-File > Settings > Reporting: tick *Enable TCP Server API* and *Accept TCP
-Requests*, port 2442, and allow enough *TCP Max Connections* for every program
-that connects (JS8-MapAware takes one).
+Open **Settings → Callsign Lookup…** and click **Download** (or run
+`js8-mapaware --update-licences`). It downloads about 200 MB — the FCC and
+ISED amateur licence files and the GeoNames ZIP / postal code lists — builds
+`~/.local/share/JS8-MapAware/licences.db` (about 50 MB, only active
+licences) and deletes the downloads. It never updates by itself: click
+**Update now** when you want newer data (the FCC file is renewed every Sunday).
 
-## Run
+## Command-line options
 
 ```sh
-cargo run --release -- [--host 127.0.0.1] [--port 2442] [--console] [--db FILE] [--dump FILE]
+js8-mapaware [--host 127.0.0.1] [--port 2442] [--console] [--db FILE] [--dump FILE]
 ```
 
-- `--console` — print the station list in the terminal instead of the map.
+- `--console` — print the station list in the terminal instead of the map
+  (Linux; a Windows release build has no terminal window to print to).
 - `--update-licences` — download the FCC / ISED data now and exit.
 - `--licences-from DIR` — build it from `l_amat.zip`, `amateur_delim.zip`,
   `US.zip` and `CA.zip` already in DIR.
 - `--window` — with `--console`: how far back to show stations (default 120 minutes).
 - `--db` — data file (default `~/.local/share/JS8-MapAware/mapaware.db`).
 - `--dump` — save every line JS8Call sends, for checking message formats.
-
-## Install (Linux)
-
-```sh
-cargo build --release
-tools/install-linux.sh --desktop
-```
-
-Copies the program to `~/.local/bin/js8-mapaware`, puts the icon in
-`~/.local/share/icons` and adds **JS8-MapAware** to the menu (under Ham Radio /
-Internet); `--desktop` adds a desktop icon too. No sudo needed. Run it again
-after each new build to update; `tools/install-linux.sh --uninstall` removes
-it (settings and data are kept).
-
-The icon is `assets/icon/js8-mapaware.svg` (a station pin sending a signal
-over a night topo map). After changing it, `cargo run --example make_icons`
-redraws the PNG sizes.
 
 ## Test without a radio
 
@@ -188,6 +224,32 @@ itself: run `cargo build` before trying a change.
 
 `assets/basemap.json` is made from Natural Earth (public domain) by
 `tools/make_basemap.py`; its header says which four files to download.
+
+## Development status
+
+- **Phase 1 (done):** connects to JS8Call, keeps 7 days of stations, and works
+  out heard / mutual / heard via heartbeat with SNR both ways.
+- **Phase 2 (done, first version):** the map window. Built-in offline world map
+  (Natural Earth), station dots colored like Spotter's (blue = I hear,
+  orange = mutual, gold ring = heard via heartbeat), callsign labels that grow
+  with zoom, lines from you to mutual stations, and a popup per station with
+  SNR both ways, distance and bearing, frequency, times and recent messages.
+  Stations with no grid are listed under the map.
+- **Station locations (done):** each station is placed by, in order:
+  1. **the grid JS8Call gives** (its GRID field: heartbeats, CQs, GRID
+     messages), then a grid the station sent in a message;
+  2. **the callsign cache** — every grid heard is remembered for good
+     (`grid_cache` table); an entry only changes when that station is heard
+     with a different grid;
+  3. **its licence address** — FCC (US, by ZIP code) or ISED (Canada, by
+     postal area). Drawn as a hollow ring, since it is only approximate.
+- **Phase 3, map tiles (done):** choose any tile folder from the **Map**
+  menu (top right). A folder of `.mbtiles` files (like SitRepMapper's) loads
+  them all, tried in name order, so an overview file and detail files work
+  together; a folder without them is read as `z/x/y.png` / `.jpg` tiles.
+  Missing zoom levels are filled by scaling up the nearest lower-zoom tile.
+  The folder is remembered; switch back to the built-in map any time.
+- Phase 4 (started): StatRep diamonds, MCForms (badge + decoded form window), QSO lines between other stations, message log, group colors and group filter. Phase 4 done.
 
 ## JS8Call API notes (learned on the air)
 

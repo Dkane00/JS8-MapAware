@@ -6,6 +6,9 @@
 //!   js8-mapaware --update-licences          download FCC / ISED data now
 //!   js8-mapaware --licences-from DIR        build it from files already downloaded
 
+// On Windows, don't open a console window next to the map (release builds).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use js8_mapaware::client::Client;
 use js8_mapaware::model::{Model, now_ms};
 use js8_mapaware::licence::{self, Licences, UpdateState};
