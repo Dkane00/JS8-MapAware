@@ -5,7 +5,8 @@ use crate::client::Client;
 use crate::geo;
 use crate::grid;
 use crate::licence::{self, Licences, UpdateState};
-use crate::model::{Model, now_ms};
+use crate::model::{Model, looks_like_call, now_ms};
+use crate::msglog;
 use crate::mcforms::{self, Catalog};
 use crate::stations::{self, Kind, Loc, McHeard, Qso, StationView};
 use crate::tiles::TileLayer;
@@ -221,6 +222,32 @@ fn star(painter: &egui::Painter, c: Pos2, r: f32, fill: Color32) {
     painter.add(Shape::closed_line(pts, Stroke::new(1.5, Color32::WHITE)));
 }
 
+/// The message log's color for each type of message.
+fn log_kind_color(k: msglog::Kind, dark: bool) -> Color32 {
+    match k {
+        msglog::Kind::StatRep => STATREP_RED,
+        msglog::Kind::McForm => Color32::from_rgb(0x29, 0x79, 0xff),
+        msglog::Kind::Qso => QSO_PINK,
+        msglog::Kind::Group => QSO_TEAL,
+        msglog::Kind::Query => Color32::from_rgb(0xab, 0x47, 0xbc),
+        msglog::Kind::Auto | msglog::Kind::Other => {
+            if dark { Color32::from_gray(150) } else { Color32::from_gray(110) }
+        }
+    }
+}
+
+fn log_hours_name(h: i64) -> &'static str {
+    match h {
+        1 => "Last hour",
+        2 => "Last 2 hours",
+        6 => "Last 6 hours",
+        12 => "Last 12 hours",
+        24 => "Last 24 hours",
+        48 => "Last 2 days",
+        _ => "Last 7 days",
+    }
+}
+
 /// A station's point: a circle, or a diamond for a station that sent a
 /// StatRep. Hollow when placed from a licence address.
 fn station_point(painter: &egui::Painter, pos: Pos2, radius: f32, diamond: bool, hollow: bool, col: Color32, bg: Color32) {
@@ -361,6 +388,14 @@ pub struct MapApp {
     win_map: bool,
     win_lic: bool,
     win_db: bool,
+    /// The message log window and its filters.
+    win_log: bool,
+    log: Vec<msglog::LogMsg>,
+    log_gen: u64,
+    log_kind: Option<msglog::Kind>,
+    log_find: String,
+    log_hours: i64,
+    log_band: bool,
     edit_call: String,
     edit_grid: String,
     /// A "really clear / delete?" question waiting for an answer.
@@ -433,6 +468,13 @@ impl MapApp {
             win_map: false,
             win_lic: false,
             win_db: false,
+            win_log: false,
+            log: Vec::new(),
+            log_gen: u64::MAX,
+            log_kind: None,
+            log_find: String::new(),
+            log_hours: 24,
+            log_band: true,
             edit_call: String::new(),
             edit_grid: String::new(),
             confirm: None,
@@ -598,6 +640,9 @@ impl MapApp {
         if pressed(Key::U) {
             self.show_us();
         }
+        if pressed(Key::M) {
+            self.win_log = !self.win_log;
+        }
         if pressed(Key::R) {
             self.client.refresh();
             self.built_gen = u64::MAX;
@@ -737,6 +782,9 @@ impl MapApp {
             })
             .0
             .on_hover_text("Choose which lines are drawn");
+            if ui.button("Log").on_hover_text("Message log: every message heard (M)").clicked() {
+                self.win_log = !self.win_log;
+            }
             self.settings_menu(ui);
         });
     }
@@ -1517,6 +1565,7 @@ impl MapApp {
         let mut open = true;
         let mut open_form: Option<McHeard> = None;
         let mut open_jump: Option<String> = None;
+        let mut open_log = false;
         egui::Window::new(RichText::new(&call).strong().monospace().size(16.0))
             .id(egui::Id::new("station_popup"))
             .open(&mut open)
@@ -1616,7 +1665,12 @@ impl MapApp {
                 });
                 if !history.is_empty() {
                     ui.separator();
-                    ui.label(RichText::new("Recent").small().strong());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Recent").small().strong());
+                        if ui.small_button("Message log").on_hover_text("Every message sent by or to this station").clicked() {
+                            open_log = true;
+                        }
+                    });
                     for (ts, text) in history {
                         ui.label(RichText::new(format!("{}  {}", chrono::DateTime::from_timestamp_millis(ts).map(|t| t.format("%H:%MZ").to_string()).unwrap_or_default(), text)).monospace().small());
                     }
@@ -1626,12 +1680,174 @@ impl MapApp {
             self.selected = None;
         }
         if let Some(f) = open_form {
-            self.form_view = Some((call, f));
+            self.form_view = Some((call.clone(), f));
         }
         if let Some(c) = open_jump {
             self.center_on(&c);
             let at = self.map_rect.center();
             self.select(&c, at);
+        }
+        if open_log {
+            self.log_find = call;
+            self.log_kind = None;
+            self.win_log = true;
+        }
+    }
+
+    /// The message log window: every message heard, newest first, with a
+    /// type filter and a search box (like Spotter's Traffic table).
+    fn log_window(&mut self, ctx: &egui::Context) {
+        if !self.win_log {
+            return;
+        }
+        {
+            let m = self.model.lock().unwrap();
+            if m.generation != self.log_gen {
+                self.log = msglog::build(&m, now_ms() - 7 * 86_400_000);
+                self.log_gen = m.generation;
+            }
+        }
+        let dark = ctx.global_style().visuals.dark_mode;
+        let now = now_ms();
+        let cutoff = now - self.log_hours * 3_600_000;
+        let find = self.log_find.trim().to_ascii_uppercase();
+        let my_dial = self.my_dial;
+        let band = self.log_band;
+        let shown_base: Vec<&msglog::LogMsg> = self
+            .log
+            .iter()
+            .rev()
+            .filter(|l| l.ts >= cutoff && (!band || stations::on_band(my_dial, l.dial)))
+            .filter(|l| find.is_empty() || l.from.contains(&find) || l.to.contains(&find) || l.text.to_ascii_uppercase().contains(&find))
+            .collect();
+        let count = |k: msglog::Kind| shown_base.iter().filter(|l| l.kind == k).count();
+        let counts: Vec<(msglog::Kind, usize)> = msglog::Kind::ALL.iter().map(|k| (*k, count(*k))).collect();
+        let total = shown_base.len();
+        let kind = self.log_kind;
+        let rows: Vec<msglog::LogMsg> = shown_base.into_iter().filter(|l| kind.is_none_or(|k| l.kind == k)).cloned().collect();
+        let mut open = true;
+        let mut jump: Option<String> = None;
+        let mut form: Option<(String, McHeard)> = None;
+        let max_h = (self.map_rect.height() - 40.0).max(240.0);
+        egui::Window::new(RichText::new("Message Log").strong())
+            .id(egui::Id::new("message_log"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_pos(self.map_rect.left_bottom() + Vec2::new(20.0, -460.0))
+            .default_size([960.0, 420.0])
+            .max_height(max_h)
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.selectable_label(self.log_kind.is_none(), format!("All {total}")).clicked() {
+                        self.log_kind = None;
+                    }
+                    for (k, n) in &counts {
+                        let sel = self.log_kind == Some(*k);
+                        let txt = RichText::new(format!("{} {n}", k.name())).color(log_kind_color(*k, dark));
+                        if ui.selectable_label(sel, txt).on_hover_text(k.help()).clicked() {
+                            self.log_kind = if sel { None } else { Some(*k) };
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Find");
+                    ui.add(egui::TextEdit::singleline(&mut self.log_find).hint_text("callsign or words").desired_width(160.0));
+                    if !self.log_find.is_empty() && ui.small_button("Clear").clicked() {
+                        self.log_find.clear();
+                    }
+                    ui.separator();
+                    egui::ComboBox::from_id_salt("log_hours")
+                        .selected_text(log_hours_name(self.log_hours))
+                        .show_ui(ui, |ui| {
+                            for h in [1, 2, 6, 12, 24, 48, 168] {
+                                ui.selectable_value(&mut self.log_hours, h, log_hours_name(h));
+                            }
+                        });
+                    ui.checkbox(&mut self.log_band, "This band only")
+                        .on_hover_text("Only messages on the band JS8Call is tuned to");
+                });
+                ui.separator();
+                let w = [92.0, 92.0, 34.0, 84.0, 84.0, 62.0];
+                let head = |ui: &mut egui::Ui, t: &str, w: f32| {
+                    ui.add_sized([w, 16.0], egui::Label::new(RichText::new(t).small().strong()).halign(egui::Align::Min));
+                };
+                ui.horizontal(|ui| {
+                    for (t, w) in ["Time (UTC)", "Freq", "SNR", "From", "To", "Type"].iter().zip(w) {
+                        head(ui, t, w);
+                    }
+                    head(ui, "Message", 200.0);
+                });
+                if rows.is_empty() {
+                    ui.label(RichText::new("No messages heard in this time.").weak());
+                    return;
+                }
+                let today = chrono::Utc::now().format("%m-%d").to_string();
+                let row_h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
+                egui::ScrollArea::both().auto_shrink([false, false]).show_rows(ui, row_h, rows.len(), |ui, range| {
+                    for l in &rows[range] {
+                        ui.horizontal(|ui| {
+                            let t = chrono::DateTime::from_timestamp_millis(l.ts);
+                            let day = t.map(|t| t.format("%m-%d").to_string()).unwrap_or_default();
+                            let hm = t.map(|t| t.format("%H:%M:%S").to_string()).unwrap_or_default();
+                            let when = if day == today { hm } else { format!("{day} {}", &hm[..5.min(hm.len())]) };
+                            ui.add_sized([w[0], row_h], egui::Label::new(RichText::new(when).monospace()).halign(egui::Align::Min))
+                                .on_hover_text(utc(l.ts));
+                            let freq = if l.dial > 0.0 { format!("{:.3} +{:.0}", l.dial / 1e6, l.offset) } else { String::new() };
+                            ui.add_sized([w[1], row_h], egui::Label::new(RichText::new(freq).monospace().small()).halign(egui::Align::Min));
+                            ui.add_sized([w[2], row_h], egui::Label::new(RichText::new(format!("{:+.0}", l.snr)).monospace().small()).halign(egui::Align::Min));
+                            for (call, wd) in [(&l.from, w[3]), (&l.to, w[4])] {
+                                if looks_like_call(call) {
+                                    let mut txt = RichText::new(call.as_str()).monospace();
+                                    if l.sent && call == &l.from {
+                                        txt = txt.color(MY_COLOR);
+                                    }
+                                    if ui.add_sized([wd, row_h], egui::Link::new(txt)).on_hover_text(format!("Show {call} on the map")).clicked() {
+                                        jump = Some(call.clone());
+                                    }
+                                } else {
+                                    ui.add_sized([wd, row_h], egui::Label::new(RichText::new(call.as_str()).monospace()).halign(egui::Align::Min));
+                                }
+                            }
+                            let color = match l.kind {
+                                msglog::Kind::McForm => mcforms::parse_message(&l.body()).map(|f| mcf_color(&f.form_id)).unwrap_or(log_kind_color(l.kind, dark)),
+                                k => log_kind_color(k, dark),
+                            };
+                            ui.add_sized([w[5], row_h], egui::Label::new(RichText::new(l.kind.name()).color(color).strong()).halign(egui::Align::Min));
+                            match l.kind {
+                                // The report itself is CommStat's job.
+                                msglog::Kind::StatRep => {
+                                    ui.label(RichText::new("StatRep — read it in CommStat").italics().weak());
+                                }
+                                msglog::Kind::McForm => {
+                                    if let Some(msg) = mcforms::parse_message(&l.body()) {
+                                        if ui.small_button("Open").on_hover_text("Read the form").clicked() {
+                                            form = Some((l.from.clone(), McHeard { ts: l.ts, msg: msg.clone(), text: l.body() }));
+                                        }
+                                        let title = self.forms.get(&msg.form_id).map(|f| f.title.clone()).unwrap_or_default();
+                                        ui.label(format!("{} {title}", msg.form_id));
+                                    }
+                                }
+                                _ => {
+                                    let text = if l.text.is_empty() { "…".to_string() } else { l.text.clone() };
+                                    let text = if l.sent { format!("{text}   (sent by you)") } else { text };
+                                    ui.add(egui::Label::new(RichText::new(text).monospace()).truncate()).on_hover_text(l.body());
+                                }
+                            }
+                        });
+                    }
+                });
+            });
+        if !open {
+            self.win_log = false;
+        }
+        if let Some(c) = jump {
+            self.center_on(&c);
+            let at = self.map_rect.center();
+            self.select(&c, at);
+        }
+        if form.is_some() {
+            self.form_view = form;
         }
     }
 
@@ -1894,6 +2110,7 @@ impl eframe::App for MapApp {
         let ctx = ui.ctx().clone();
         self.popup(&ctx);
         self.form_window(&ctx);
+        self.log_window(&ctx);
         self.settings_windows(&ctx);
     }
 

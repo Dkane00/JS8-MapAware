@@ -11,6 +11,7 @@ pub mod geo;
 pub mod grid;
 pub mod licence;
 pub mod mcforms;
+pub mod msglog;
 pub mod model;
 pub mod stations;
 pub mod tiles;

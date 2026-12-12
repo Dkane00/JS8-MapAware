@@ -31,7 +31,7 @@ See [NOTICE.md](NOTICE.md).
   together; a folder without them is read as `z/x/y.png` / `.jpg` tiles.
   Missing zoom levels are filled by scaling up the nearest lower-zoom tile.
   The folder is remembered; switch back to the built-in map any time.
-- Phase 4 (started): StatRep diamonds, MCForms (badge + decoded form window), QSO lines between other stations. Next: message log, group colors.
+- Phase 4 (started): StatRep diamonds, MCForms (badge + decoded form window), QSO lines between other stations, message log. Next: group colors.
 
 ## Licence data
 
@@ -54,6 +54,7 @@ details. Colors follow the system light/dark setting unless you pick one.
 | `R` | Ask JS8Call for fresh station lists |
 | `/` | Jump to the Find box (Enter centres on the station) |
 | `L` | Callsign labels on / off |
+| `M` | Message log open / closed |
 | `D` | Dark / light map |
 | `1` `2` `3` `4` | All / I hear / Mutual / Heard via heartbeat |
 | `+` / `-` | Zoom in / out |
@@ -97,6 +98,17 @@ decoded frame JS8Call reports, not only messages to you.
 The **Labels** menu has a tick box for each kind of label: callsigns, StatRep
 diamonds, MCForm badges, the pink QSO outline, place names and the legend. The **Lines**
 menu chooses the lines from you to mutual stations and the QSO lines.
+
+The **Log** button (or `M`) opens the **Message Log**: every message heard in
+the last 7 days, newest first, with time, frequency, SNR, sender, who it was
+to, its type and the text. The type buttons along the top filter it
+(StatRep, MCForm, QSO, Group, Query, Auto = what JS8Call sends by itself, and
+Other), with a count on each. **Find** searches callsigns and words; the time
+choice and "This band only" narrow it further. Click a callsign to show that
+station on the map; click **Open** on an MCForm to read it. StatReps show only
+that one was sent — read them in CommStat. The same message heard twice
+(directed and band activity) is listed once. The station info's
+**Message log** button opens the log for that station.
 
 Hover over your callsign to see JS8Call's frequency: only stations on that
 band are shown.

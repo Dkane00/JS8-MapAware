@@ -219,7 +219,7 @@ pub fn base_call(call: &str) -> &str {
     call.split('/').next().unwrap_or(call)
 }
 
-fn on_band(my_dial: f64, dial: f64) -> bool {
+pub fn on_band(my_dial: f64, dial: f64) -> bool {
     my_dial <= 0.0 || dial <= 0.0 || (dial - my_dial).abs() <= BAND_HZ
 }
 
