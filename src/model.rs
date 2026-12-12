@@ -134,6 +134,9 @@ pub struct Model {
     pub spots: Vec<SpotRec>,
     pub directed: Vec<DirectedRec>,
     pub band_text: Vec<BandTextRec>,
+    /// Messages between other stations, from the first frame of each
+    /// (RX.ACTIVITY): (from, to, time).
+    pub qso_msgs: Vec<(String, String, i64)>,
     /// Stations JS8Call reports with a decode time before this are ignored
     /// (set when JS8Call's lists are cleared).
     pub clear_ms: i64,
@@ -183,6 +186,25 @@ pub fn text_grid(text: &str) -> Option<String> {
         return (!g.is_empty()).then_some(g);
     }
     grid::find_grid_in_text(text)
+}
+
+/// A plain callsign (letters and digits, maybe "/P"), not a group or command.
+pub fn looks_like_call(s: &str) -> bool {
+    let base = crate::stations::base_call(s);
+    (3..=10).contains(&base.len())
+        && base.chars().all(|c| c.is_ascii_alphanumeric())
+        && base.chars().any(|c| c.is_ascii_digit())
+        && base.chars().any(|c| c.is_ascii_alphabetic())
+        && !base.chars().next().is_some_and(|c| c.is_ascii_digit() && base.len() < 4)
+}
+
+/// "K1ABC: W1AW SNR -05" -> Some(("K1ABC", "W1AW")): who a message is to,
+/// when it is to a single station.
+pub fn message_pair(text: &str) -> Option<(String, String)> {
+    let (from, rest) = text.trim().split_once(':')?;
+    let from = from.trim().to_ascii_uppercase();
+    let to = rest.split_whitespace().next()?.trim_end_matches(['♢', ',']).to_ascii_uppercase();
+    (looks_like_call(&from) && looks_like_call(&to) && from != to).then_some((from, to))
 }
 
 /// A CommStat StatRep found in a message.
@@ -250,6 +272,8 @@ impl Model {
              CREATE TABLE IF NOT EXISTS band_text(call TEXT, text TEXT, snr REAL, dial REAL,
                  offset REAL, ts INTEGER);
              CREATE INDEX IF NOT EXISTS band_text_ts ON band_text(ts);
+             CREATE TABLE IF NOT EXISTS qso_msgs(from_call TEXT, to_call TEXT, ts INTEGER);
+             CREATE INDEX IF NOT EXISTS qso_msgs_ts ON qso_msgs(ts);
              CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
              CREATE TABLE IF NOT EXISTS grid_cache(call TEXT PRIMARY KEY, grid TEXT,
                  how TEXT, ts INTEGER);",
@@ -271,7 +295,10 @@ impl Model {
         db.execute("DELETE FROM spots WHERE ts < ?1", [since])?;
         db.execute("DELETE FROM directed WHERE ts < ?1", [since])?;
         db.execute("DELETE FROM band_text WHERE ts < ?1", [since])?;
+        db.execute("DELETE FROM qso_msgs WHERE ts < ?1", [since])?;
 
+        let mut st = db.prepare("SELECT from_call,to_call,ts FROM qso_msgs ORDER BY ts")?;
+        self.qso_msgs = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
         let mut st = db.prepare("SELECT call,grid,snr,dial,offset,speed,ts,source FROM spots ORDER BY ts")?;
         self.spots = st
             .query_map([], |r| {
@@ -373,11 +400,12 @@ impl Model {
         self.spots.clear();
         self.directed.clear();
         self.band_text.clear();
+        self.qso_msgs.clear();
         self.seen.clear();
         self.clear_ms = now;
         self.save_setting("clear_ms", &now.to_string());
         if let Some(db) = &self.db {
-            let _ = db.execute_batch("DELETE FROM spots; DELETE FROM directed; DELETE FROM band_text; VACUUM;");
+            let _ = db.execute_batch("DELETE FROM spots; DELETE FROM directed; DELETE FROM band_text; DELETE FROM qso_msgs; VACUUM;");
         }
         self.generation += 1;
     }
@@ -420,7 +448,7 @@ impl Model {
         DbStats {
             path,
             bytes,
-            records: self.spots.len() + self.directed.len() + self.band_text.len(),
+            records: self.spots.len() + self.directed.len() + self.band_text.len() + self.qso_msgs.len(),
             calls: calls.len(),
             remembered: self.cache.len(),
             oldest: self.spots.first().map(|s| s.ts),
@@ -433,11 +461,13 @@ impl Model {
         self.spots.retain(|s| s.ts >= since);
         self.directed.retain(|d| d.ts >= since);
         self.band_text.retain(|b| b.ts >= since);
+        self.qso_msgs.retain(|q| q.2 >= since);
         self.seen.retain(|k| k.2 >= since);
         if let Some(db) = &self.db {
             let _ = db.execute("DELETE FROM spots WHERE ts < ?1", [since]);
             let _ = db.execute("DELETE FROM directed WHERE ts < ?1", [since]);
             let _ = db.execute("DELETE FROM band_text WHERE ts < ?1", [since]);
+            let _ = db.execute("DELETE FROM qso_msgs WHERE ts < ?1", [since]);
         }
     }
 
@@ -540,6 +570,24 @@ impl Model {
         self.generation += 1;
     }
 
+    /// Note a message between two other stations (from its first frame).
+    /// The same pair again within 20 s is the same message.
+    fn add_qso_msg(&mut self, text: &str, ts: i64) {
+        let Some((from, to)) = message_pair(text) else { return };
+        let me = self.my_call.as_str();
+        if me.is_empty() || from == me || to == me {
+            return;
+        }
+        if self.qso_msgs.iter().rev().take(40).any(|q| q.0 == from && q.1 == to && (q.2 - ts).abs() < 20_000) {
+            return;
+        }
+        if let Some(db) = &self.db {
+            let _ = db.execute("INSERT INTO qso_msgs VALUES(?1,?2,?3)", params![from, to, ts]);
+        }
+        self.qso_msgs.push((from, to, ts));
+        self.generation += 1;
+    }
+
     pub fn set_connected(&mut self, up: bool, status: &str) {
         self.connected = up;
         self.status = status.to_string();
@@ -594,6 +642,10 @@ impl Model {
             }
             Event::Dial(d) => self.note_dial(d),
             Event::TxText(t) => self.apply_tx_text(&t, now),
+            Event::Activity { text, utc_ms } => {
+                let ts = if utc_ms > 0 { utc_ms } else { now };
+                self.add_qso_msg(&text, ts);
+            }
             Event::Close => self.set_connected(false, "JS8Call closed — reconnecting…"),
             Event::Other(_) => {}
         }

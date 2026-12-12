@@ -12,7 +12,7 @@ See [NOTICE.md](NOTICE.md).
 - **Phase 1 (done):** connects to JS8Call, keeps 7 days of stations, and works
   out heard / mutual / heard via heartbeat with SNR both ways.
 - **Phase 2 (done, first version):** the map window. Built-in offline world map
-  (Natural Earth), station dots coloured like Spotter's (blue = I hear,
+  (Natural Earth), station dots colored like Spotter's (blue = I hear,
   orange = mutual, gold ring = heard via heartbeat), callsign labels that grow
   with zoom, lines from you to mutual stations, and a popup per station with
   SNR both ways, distance and bearing, frequency, times and recent messages.
@@ -31,7 +31,7 @@ See [NOTICE.md](NOTICE.md).
   together; a folder without them is read as `z/x/y.png` / `.jpg` tiles.
   Missing zoom levels are filled by scaling up the nearest lower-zoom tile.
   The folder is remembered; switch back to the built-in map any time.
-- Phase 4 (started): StatRep badges, MCForms (badge + decoded form window). Next: QSO lines, message log.
+- Phase 4 (started): StatRep diamonds, MCForms (badge + decoded form window), QSO lines between other stations. Next: message log, group colors.
 
 ## Licence data
 
@@ -45,7 +45,7 @@ licences) and deletes the downloads. It never updates by itself: click
 ## Using the map
 
 Drag to move, scroll to zoom (double-click zooms in), click a station for its
-details. Colours follow the system light/dark setting unless you pick one.
+details. Colors follow the system light/dark setting unless you pick one.
 
 | Key | Action |
 |---|---|
@@ -53,7 +53,7 @@ details. Colours follow the system light/dark setting unless you pick one.
 | `U` | Show the United States (the **US** button) |
 | `R` | Ask JS8Call for fresh station lists |
 | `/` | Jump to the Find box (Enter centres on the station) |
-| `L` | Labels on / off |
+| `L` | Callsign labels on / off |
 | `D` | Dark / light map |
 | `1` `2` `3` `4` | All / I hear / Mutual / Heard via heartbeat |
 | `+` / `-` | Zoom in / out |
@@ -63,26 +63,40 @@ The **Settings** menu opens a small window for each group:
 
 - **User Info…** — your callsign and grid. By default they come from
   JS8Call; untick *Use the callsign and grid from JS8Call* to type your own.
-- **Map & Colours…** — built-in map or map tiles, the tile folder, darker
-  tiles in the dark theme, and Auto / Dark / Light colours.
+- **Map & Colors…** — built-in map or map tiles, the tile folder, darker
+  tiles in the dark theme, and Auto / Dark / Light colors.
 - **Callsign Lookup…** — download, update or delete the FCC / ISED data.
 - **Grid Database…** — how much is stored, clear the heard stations or the
   remembered grids (all of them, or only those not heard for 3 months,
   6 months, 1 year, 1 year 6 months or 2 years), and open the data folder.
 
-A red **SR** badge on a callsign means a CommStat StatRep came in for that
-station in the last 7 days (with labels off, a small red corner on its dot).
+A station drawn as a **diamond** instead of a dot sent a CommStat StatRep in
+the last 7 days (same colors as the dots; hollow when placed from a licence
+address).
 The station info says when, and who forwarded it if it came second-hand.
 MapAware doesn't show the report itself — read it in CommStat.
 
-A purple **F!104** badge means the station sent an MCForm (JS8Spotter /
-SitRepNet micro form; with labels off, a small purple corner on its dot).
+A small colored badge with a number, such as **104**, means the station sent
+that MCForm (JS8Spotter / SitRepNet micro form). The color is the form's
+series, like Spotter: teal 1xx station / net, orange 3xx situation, purple
+5xx area assessment, blue 7xx group forms, gray others. With labels off it is
+a small colored corner on the dot.
 **Click the badge to read the form** — MapAware decodes it against the form
 file and shows each question with its answer, the typed fields, the comment
 and when it was filled in. The station info lists the station's forms with an
 **Open form** link. 34 forms are built in; to add or update one, put its
 `.txt` file in `~/.local/share/JS8-MapAware/forms` (read when MapAware
 starts — the form window's **Open forms folder** button opens it).
+
+Teal dashed lines join two other stations working each other (heard in the
+time window), and both callsigns get a pink outline — dimmer once the QSO is
+15 minutes old, and line and outline go away after 30 minutes; the station info says who
+they are working (click the call to jump there). These come from every
+decoded frame JS8Call reports, not only messages to you.
+
+The **Labels** menu has a tick box for each kind of label: callsigns, StatRep
+diamonds, MCForm badges, the pink QSO outline, place names and the legend. The **Lines**
+menu chooses the lines from you to mutual stations and the QSO lines.
 
 Hover over your callsign to see JS8Call's frequency: only stations on that
 band are shown.

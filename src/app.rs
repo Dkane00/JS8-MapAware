@@ -7,7 +7,7 @@ use crate::grid;
 use crate::licence::{self, Licences, UpdateState};
 use crate::model::{Model, now_ms};
 use crate::mcforms::{self, Catalog};
-use crate::stations::{self, Kind, Loc, McHeard, StationView};
+use crate::stations::{self, Kind, Loc, McHeard, Qso, StationView};
 use crate::tiles::TileLayer;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Key, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2,
@@ -61,6 +61,14 @@ pub struct Settings {
     pub window_min: i64,
     pub labels: bool,
     pub lines: bool,
+    /// Dashed lines between other stations working each other.
+    pub qso_lines: bool,
+    /// Labels menu: StatRep / MCForm / QSO badges, place names, legend.
+    pub sr_badges: bool,
+    pub mcf_badges: bool,
+    pub qso_badges: bool,
+    pub place_names: bool,
+    pub legend: bool,
     pub theme: ThemeChoice,
     /// Draw map tiles from `tile_folder` over the built-in map.
     pub use_tiles: bool,
@@ -81,6 +89,12 @@ impl Default for Settings {
             window_min: 120,
             labels: true,
             lines: true,
+            qso_lines: true,
+            sr_badges: true,
+            mcf_badges: true,
+            qso_badges: true,
+            place_names: true,
+            legend: true,
             theme: ThemeChoice::Auto,
             use_tiles: false,
             tile_folder: None,
@@ -109,7 +123,7 @@ impl Settings {
     }
 }
 
-/// Map colours for one theme.
+/// Map colors for one theme.
 struct Palette {
     ocean: Color32,
     land: Color32,
@@ -143,7 +157,7 @@ const LIGHT: Palette = Palette {
     chip_text: Color32::from_rgb(0x10, 0x18, 0x20),
 };
 
-/// Spotter's station colours (js8map_theme.py COLORS).
+/// Spotter's station colors (js8map_theme.py COLORS).
 fn kind_color(k: Kind, dark: bool) -> Color32 {
     match (k, dark) {
         (Kind::Heard, true) => Color32::from_rgb(0x40, 0xc4, 0xff),
@@ -165,10 +179,73 @@ const MY_COLOR: Color32 = Color32::from_rgb(0xff, 0x44, 0x22);
 /// The StatRep badge (CommStat's report came in for this station).
 const STATREP_RED: Color32 = Color32::from_rgb(0xe5, 0x39, 0x35);
 
-/// The MCForm badge (click it to read the form).
-const MCF_PURPLE: Color32 = Color32::from_rgb(0x8e, 0x44, 0xad);
+/// QSO lines (other stations working each other).
+const QSO_TEAL: Color32 = Color32::from_rgb(0x26, 0xc6, 0xda);
+/// Callsign outline for a station in a QSO with another station.
+const QSO_PINK: Color32 = Color32::from_rgb(0xff, 0x5c, 0xb8);
+/// A QSO older than this is drawn dimmer; older than QSO_GONE_MS, not at all.
+const QSO_DIM_MS: i64 = 15 * 60_000;
+const QSO_GONE_MS: i64 = 30 * 60_000;
 
-/// A small coloured badge with white text, left edge at `left`, centred on `y`.
+/// MCForm color by series, like Spotter: 1xx station / net, 3xx
+/// situation, 5xx area assessment, 7xx group forms, anything else gray.
+fn mcf_color(form_id: &str) -> Color32 {
+    match form_id.trim_start_matches("F!").chars().next() {
+        Some('1') => Color32::from_rgb(0x17, 0xa2, 0xb8),
+        Some('3') => Color32::from_rgb(0xfd, 0x7e, 0x14),
+        Some('5') => Color32::from_rgb(0x8e, 0x44, 0xad),
+        Some('7') => Color32::from_rgb(0x29, 0x79, 0xff),
+        _ => Color32::from_rgb(0x6c, 0x75, 0x7d),
+    }
+}
+
+/// Our own station: a five-pointed star with a white edge.
+fn star(painter: &egui::Painter, c: Pos2, r: f32, fill: Color32) {
+    let pts: Vec<Pos2> = (0..10)
+        .map(|i| {
+            let a = std::f32::consts::PI * (i as f32 / 5.0) - std::f32::consts::FRAC_PI_2;
+            let rr = if i % 2 == 0 { r } else { r * 0.45 };
+            c + Vec2::new(a.cos() * rr, a.sin() * rr)
+        })
+        .collect();
+    // A star isn't convex, so fill it as a fan of triangles from the centre.
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(c, fill);
+    for p in &pts {
+        mesh.colored_vertex(*p, fill);
+    }
+    for i in 0..10u32 {
+        mesh.add_triangle(0, 1 + i, 1 + (i + 1) % 10);
+    }
+    painter.add(Shape::mesh(mesh));
+    painter.add(Shape::closed_line(pts, Stroke::new(1.5, Color32::WHITE)));
+}
+
+/// A station's point: a circle, or a diamond for a station that sent a
+/// StatRep. Hollow when placed from a licence address.
+fn station_point(painter: &egui::Painter, pos: Pos2, radius: f32, diamond: bool, hollow: bool, col: Color32, bg: Color32) {
+    if diamond {
+        let d = radius * 1.35;
+        let pts = vec![pos + Vec2::new(0.0, -d), pos + Vec2::new(d, 0.0), pos + Vec2::new(0.0, d), pos + Vec2::new(-d, 0.0)];
+        // A thin white edge tells a diamond from a dot when zoomed out.
+        if hollow {
+            let e = d + 1.5;
+            let outer = vec![pos + Vec2::new(0.0, -e), pos + Vec2::new(e, 0.0), pos + Vec2::new(0.0, e), pos + Vec2::new(-e, 0.0)];
+            painter.add(Shape::closed_line(outer, Stroke::new(1.0, Color32::WHITE)));
+            painter.add(Shape::convex_polygon(pts, bg, Stroke::new(2.0, col)));
+        } else {
+            painter.add(Shape::convex_polygon(pts, col, Stroke::new(1.0, Color32::WHITE)));
+        }
+    } else if hollow {
+        painter.circle_filled(pos, radius, bg);
+        painter.circle_stroke(pos, radius - 0.5, Stroke::new(2.0, col));
+    } else {
+        painter.circle_filled(pos, radius, col);
+        painter.circle_stroke(pos, radius, Stroke::new(1.0, Color32::from_black_alpha(160)));
+    }
+}
+
+/// A small colored badge with white text, left edge at `left`, centred on `y`.
 fn badge(painter: &egui::Painter, text: &str, color: Color32, left: f32, y: f32, h: f32) -> Rect {
     let font = FontId::proportional((h * 0.72).max(8.0));
     let g = painter.layout_no_wrap(text.into(), font, Color32::WHITE);
@@ -188,8 +265,8 @@ fn badge_width(painter: &egui::Painter, text: &str, h: f32) -> f32 {
 fn mcf_badge_text(forms: &[McHeard]) -> String {
     match forms {
         [] => String::new(),
-        [f] => f.msg.form_id.clone(),
-        [f, rest @ ..] => format!("{} +{}", f.msg.form_id, rest.len()),
+        [f] => f.msg.form_id.trim_start_matches("F!").to_string(),
+        [f, rest @ ..] => format!("{} +{}", f.msg.form_id.trim_start_matches("F!"), rest.len()),
     }
 }
 
@@ -243,6 +320,8 @@ pub struct MapApp {
     base: BaseMap,
     s: Settings,
     stations: Vec<Placed>,
+    /// Other stations working each other inside the time window.
+    qsos: Vec<Qso>,
     built_gen: u64,
     built_at: Instant,
     built_window: i64,
@@ -322,6 +401,7 @@ impl MapApp {
             base: BaseMap::load(),
             s,
             stations: Vec::new(),
+            qsos: Vec::new(),
             built_gen: u64::MAX,
             built_at: Instant::now(),
             built_window: 0,
@@ -366,6 +446,7 @@ impl MapApp {
             return;
         }
         let mut list = stations::build(&m, self.s.window_min * 60_000, now_ms());
+        self.qsos = stations::qsos(&m, self.s.window_min * 60_000, now_ms());
         if let Some(lic) = &mut self.lic {
             lic.fill(&mut list);
         }
@@ -632,8 +713,30 @@ impl MapApp {
             if ui.button("US").on_hover_text("Show the United States (U)").clicked() {
                 self.show_us();
             }
-            ui.toggle_value(&mut self.s.labels, "Labels").on_hover_text("Callsign labels (L)");
-            ui.toggle_value(&mut self.s.lines, "Lines").on_hover_text("Lines from you to mutual stations");
+            // Stays open while boxes are ticked; a click outside closes it.
+            egui::containers::menu::MenuButton::new("Labels")
+                .config(egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside))
+                .ui(ui, |ui| {
+                ui.set_min_width(230.0);
+                ui.checkbox(&mut self.s.labels, "Callsigns  (L)");
+                ui.checkbox(&mut self.s.sr_badges, "StatRep diamonds");
+                ui.checkbox(&mut self.s.mcf_badges, "MCForm badges");
+                ui.checkbox(&mut self.s.qso_badges, "Pink outline for QSOs");
+                ui.checkbox(&mut self.s.place_names, "Place names");
+                ui.checkbox(&mut self.s.legend, "Legend");
+            })
+            .0
+            .on_hover_text("Choose what is labelled on the map");
+            // Stays open while boxes are ticked; a click outside closes it.
+            egui::containers::menu::MenuButton::new("Lines")
+                .config(egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside))
+                .ui(ui, |ui| {
+                ui.set_min_width(230.0);
+                ui.checkbox(&mut self.s.lines, "Me to mutual stations");
+                ui.checkbox(&mut self.s.qso_lines, "QSOs between other stations");
+            })
+            .0
+            .on_hover_text("Choose which lines are drawn");
             self.settings_menu(ui);
         });
     }
@@ -666,7 +769,7 @@ impl MapApp {
                 self.open_user_info();
                 ui.close();
             }
-            if ui.button("Map & Colours…").on_hover_text("Built-in map or map tiles, tile folder, dark / light").clicked() {
+            if ui.button("Map & Colors…").on_hover_text("Built-in map or map tiles, tile folder, dark / light").clicked() {
                 self.win_map = true;
                 ui.close();
             }
@@ -695,7 +798,7 @@ impl MapApp {
         let x = self.map_rect.right() - 480.0;
         let y = self.map_rect.top() + 10.0;
         self.settings_window(ctx, "User Info", |m| &mut m.win_user, Pos2::new(x, y), Self::station_section);
-        self.settings_window(ctx, "Map & Colours", |m| &mut m.win_map, Pos2::new(x - 40.0, y + 40.0), Self::map_section);
+        self.settings_window(ctx, "Map & Colors", |m| &mut m.win_map, Pos2::new(x - 40.0, y + 40.0), Self::map_section);
         self.settings_window(ctx, "Callsign Lookup", |m| &mut m.win_lic, Pos2::new(x - 80.0, y + 80.0), Self::licence_section);
         self.settings_window(ctx, "Grid Database", |m| &mut m.win_db, Pos2::new(x - 120.0, y + 120.0), Self::database_section);
     }
@@ -813,7 +916,7 @@ impl MapApp {
             ui.label(RichText::new("Tile credits").small().strong());
             ui.add(egui::Label::new(RichText::new(&t.info.credit).small().weak()).wrap());
         }
-        Self::heading(ui, "Colours");
+        Self::heading(ui, "Colors");
         ui.horizontal(|ui| {
             ui.radio_value(&mut self.s.theme, ThemeChoice::Auto, "Auto (system)");
             ui.radio_value(&mut self.s.theme, ThemeChoice::Dark, "Dark");
@@ -1188,7 +1291,7 @@ impl MapApp {
         let zoom = self.s.zoom as f32;
         let mut taken: Vec<Rect> = Vec::new();
         let free = |taken: &Vec<Rect>, r: Rect| !taken.iter().any(|t| t.intersects(r));
-        if zoom < 7.0 {
+        if zoom < 7.0 && self.s.place_names {
             let font = FontId::proportional(if zoom < 4.0 { 11.0 } else { 13.0 });
             for l in self.base.countries.iter().filter(|l| l.min_zoom <= zoom + 0.5) {
                 let p = tf(l.pos);
@@ -1205,7 +1308,7 @@ impl MapApp {
         }
         let place_font = FontId::proportional(11.5);
         let mut shown = 0;
-        for l in self.base.places.iter().filter(|l| l.min_zoom <= zoom + 1.0) {
+        for l in self.base.places.iter().filter(|l| self.s.place_names && l.min_zoom <= zoom + 1.0) {
             if shown > 250 {
                 break;
             }
@@ -1245,6 +1348,27 @@ impl MapApp {
             }
         }
 
+        // How long since each station's latest QSO message.
+        let now = now_ms();
+        let mut qso_age: std::collections::HashMap<&str, i64> = std::collections::HashMap::new();
+        for q in &self.qsos {
+            for c in [q.a.as_str(), q.b.as_str()] {
+                let a = now - q.last_ts;
+                qso_age.entry(c).and_modify(|v| *v = (*v).min(a)).or_insert(a);
+            }
+        }
+        if self.s.qso_lines {
+            let at = |call: &str| {
+                self.stations.iter().find(|p| p.st.call == call && p.world.is_some() && self.visible(p)).map(pos_of)
+            };
+            for q in self.qsos.iter().filter(|q| now - q.last_ts < QSO_GONE_MS) {
+                if let (Some(a), Some(b)) = (at(&q.a), at(&q.b)) {
+                    let fade = if now - q.last_ts < QSO_DIM_MS { 0.8 } else { 0.35 };
+                    painter.extend(Shape::dashed_line(&[a, b], Stroke::new(1.4, QSO_TEAL.gamma_multiply(fade)), 7.0, 5.0));
+                }
+            }
+        }
+
         let find = self.find.trim().to_ascii_uppercase();
         let radius = (3.5 + (zoom - 3.0).max(0.0) * 0.5).min(8.0);
         let mut hits: Vec<(Pos2, String)> = Vec::new();
@@ -1267,22 +1391,15 @@ impl MapApp {
             if found || sel {
                 painter.circle_stroke(pos, radius + 6.0, Stroke::new(2.0, ui.visuals().strong_text_color()));
             }
-            if p.st.loc.from_station() {
-                painter.circle_filled(pos, radius, col);
-                painter.circle_stroke(pos, radius, Stroke::new(1.0, Color32::from_black_alpha(160)));
-            } else {
-                // Placed from a licence address: hollow, like Spotter.
-                painter.circle_filled(pos, radius, kind_chip_bg(p.st.kind, dark));
-                painter.circle_stroke(pos, radius - 0.5, Stroke::new(2.0, col));
-            }
-            if p.st.statrep.is_some() && !self.s.labels {
-                let c = pos + Vec2::new(radius * 0.8, -radius * 0.8);
-                painter.rect_filled(Rect::from_center_size(c, Vec2::splat(6.0)), CornerRadius::same(1), STATREP_RED);
-                painter.rect_stroke(Rect::from_center_size(c, Vec2::splat(6.0)), CornerRadius::same(1), Stroke::new(1.0, Color32::WHITE), egui::StrokeKind::Outside);
-            }
-            if !p.st.mcforms.is_empty() && !self.s.labels {
-                let c = Rect::from_center_size(pos + Vec2::new(-radius * 0.8, -radius * 0.8), Vec2::splat(6.0));
-                painter.rect_filled(c, CornerRadius::same(1), MCF_PURPLE);
+            // Hollow = placed from a licence address, like Spotter.
+            let diamond = p.st.statrep.is_some() && self.s.sr_badges;
+            station_point(&painter, pos, radius, diamond, !p.st.loc.from_station(), col, kind_chip_bg(p.st.kind, dark));
+            if let Some(f) = p.st.mcforms.first()
+                && self.s.mcf_badges
+                && !self.s.labels
+            {
+                let c = Rect::from_center_size(pos + Vec2::new(-radius * 0.9, -radius * 0.9), Vec2::splat(6.0));
+                painter.rect_filled(c, CornerRadius::same(1), mcf_color(&f.msg.form_id));
                 painter.rect_stroke(c, CornerRadius::same(1), Stroke::new(1.0, Color32::WHITE), egui::StrokeKind::Outside);
                 badge_hits.push((c.expand(3.0), p.st.call.clone()));
             }
@@ -1302,33 +1419,35 @@ impl MapApp {
                 }
                 let g = painter.layout_no_wrap(p.st.call.clone(), font.clone(), pal.chip_text);
                 let mut r = Rect::from_min_size(pos + Vec2::new(radius + 4.0, -g.size().y / 2.0 - 1.0), g.size() + Vec2::new(8.0, 2.0));
-                let sr = p.st.statrep.is_some();
-                let mcf = mcf_badge_text(&p.st.mcforms);
+                let mcf = if self.s.mcf_badges { mcf_badge_text(&p.st.mcforms) } else { String::new() };
                 let h = r.height();
                 let mut badge_w = 0.0;
-                if sr {
-                    badge_w += badge_width(&painter, "SR", h) + 2.0;
-                }
                 if !mcf.is_empty() {
                     badge_w += badge_width(&painter, &mcf, h) + 2.0;
                 }
+                // In a QSO: pink outline, dimmer after 15 min, none after 30.
+                let qso_age = qso_age.get(p.st.call.as_str()).copied();
+                let qso = self.s.qso_badges && qso_age.is_some_and(|a| a < QSO_GONE_MS);
                 let whole = Rect::from_min_max(r.min, r.max + Vec2::new(badge_w, 0.0));
                 if !free(&taken, whole) {
                     continue;
                 }
                 painter.rect_filled(r, CornerRadius::same(3), kind_chip_bg(p.st.kind, dark).gamma_multiply(0.92));
-                painter.rect_stroke(r, CornerRadius::same(3), Stroke::new(1.0, kind_color(p.st.kind, dark)), egui::StrokeKind::Inside);
+                let border = if qso {
+                    let fresh = qso_age.is_some_and(|a| a < QSO_DIM_MS);
+                    Stroke::new(2.0, if fresh { QSO_PINK } else { QSO_PINK.gamma_multiply(0.45) })
+                } else {
+                    Stroke::new(1.0, kind_color(p.st.kind, dark))
+                };
+                painter.rect_stroke(r, CornerRadius::same(3), border, egui::StrokeKind::Inside);
                 painter.galley(r.min + Vec2::new(4.0, 1.0), g, pal.chip_text);
                 let mut label = r;
-                if sr {
-                    let b = badge(&painter, "SR", STATREP_RED, label.max.x + 2.0, r.center().y, h);
-                    label = label.union(b);
-                }
                 if !mcf.is_empty() {
-                    let b = badge(&painter, &mcf, MCF_PURPLE, label.max.x + 2.0, r.center().y, h);
+                    let b = badge(&painter, &mcf, mcf_color(&p.st.mcforms[0].msg.form_id), label.max.x + 2.0, r.center().y, h);
                     badge_hits.push((b.expand(1.0), p.st.call.clone()));
                     label = label.union(b);
                 }
+
                 r = label;
                 taken.push(r);
                 label_hits.push((r, pos, p.st.call.clone()));
@@ -1337,40 +1456,16 @@ impl MapApp {
 
         // Our own station.
         if let Some(m) = me {
-            let d = 7.0;
-            let pts = vec![m + Vec2::new(0.0, -d), m + Vec2::new(d, 0.0), m + Vec2::new(0.0, d), m + Vec2::new(-d, 0.0)];
-            painter.add(Shape::convex_polygon(pts, MY_COLOR, Stroke::new(1.5, Color32::WHITE)));
+            star(&painter, m, 9.0, MY_COLOR);
             if self.s.labels {
                 painter.text(m + Vec2::new(10.0, -10.0), Align2::LEFT_BOTTOM, &self.my_call, FontId::proportional(13.0), MY_COLOR);
             }
         }
 
-        // Legend + scale, bottom-left.
-        let lg = rect.left_bottom() + Vec2::new(10.0, -10.0);
-        let items = [
-            (kind_color(Kind::Heard, dark), "I hear"),
-            (kind_color(Kind::Mutual, dark), "Mutual"),
-        ];
-        // A backing panel keeps the legend readable over map tiles.
-        let panel = Rect::from_min_max(Pos2::new(lg.x - 6.0, lg.y - 102.0), Pos2::new(lg.x + 222.0, lg.y + 8.0));
-        painter.rect_filled(panel, CornerRadius::same(5), pal.ocean.gamma_multiply(0.85));
-        let mut y = lg.y - 92.0;
-        for (col, name) in items {
-            painter.circle_filled(Pos2::new(lg.x + 6.0, y), 5.0, col);
-            painter.text(Pos2::new(lg.x + 16.0, y), Align2::LEFT_CENTER, name, FontId::proportional(12.0), pal.place_text);
-            y += 16.0;
+        // Legend, bottom-left (only what is switched on).
+        if self.s.legend {
+            self.draw_legend(&painter, rect, dark, pal);
         }
-        painter.circle_stroke(Pos2::new(lg.x + 6.0, y), 6.5, Stroke::new(1.5, HB_GOLD));
-        painter.text(Pos2::new(lg.x + 16.0, y), Align2::LEFT_CENTER, "Heard via heartbeat", FontId::proportional(12.0), pal.place_text);
-        y += 16.0;
-        painter.circle_stroke(Pos2::new(lg.x + 6.0, y), 4.5, Stroke::new(2.0, pal.place_text));
-        painter.text(Pos2::new(lg.x + 16.0, y), Align2::LEFT_CENTER, "Hollow = licence address (approx.)", FontId::proportional(12.0), pal.place_text);
-        y += 16.0;
-        let b = badge(&painter, "SR", STATREP_RED, lg.x - 1.0, y, 13.0);
-        painter.text(Pos2::new(b.max.x + 5.0, y), Align2::LEFT_CENTER, "Sent a StatRep (see CommStat)", FontId::proportional(12.0), pal.place_text);
-        y += 16.0;
-        let b = badge(&painter, "F!", MCF_PURPLE, lg.x - 1.0, y, 13.0);
-        painter.text(Pos2::new(b.max.x + 5.0, y), Align2::LEFT_CENTER, "Sent an MCForm (click to read)", FontId::proportional(12.0), pal.place_text);
 
         // ── Clicks and hover ──
         // A label is drawn over any dot beneath it, so it is checked first.
@@ -1421,6 +1516,7 @@ impl MapApp {
         let history = self.history(&call);
         let mut open = true;
         let mut open_form: Option<McHeard> = None;
+        let mut open_jump: Option<String> = None;
         egui::Window::new(RichText::new(&call).strong().monospace().size(16.0))
             .id(egui::Id::new("station_popup"))
             .open(&mut open)
@@ -1444,10 +1540,24 @@ impl MapApp {
                     }
                     ui.label(RichText::new(text).color(STATREP_RED).strong()).on_hover_text("Open CommStat to read it.");
                 }
+                let mut jump: Option<String> = None;
+                for q in self.qsos.iter().filter(|q| q.a == st.call || q.b == st.call) {
+                    let other = if q.a == st.call { &q.b } else { &q.a };
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Working").color(QSO_TEAL).strong());
+                        if ui.link(RichText::new(other).monospace().strong()).on_hover_text("Show that station").clicked() {
+                            jump = Some(other.clone());
+                        }
+                        ui.label(RichText::new(format!("{} message{}, last {}", q.messages, if q.messages == 1 { "" } else { "s" }, utc(q.last_ts))).small());
+                    });
+                }
+                if let Some(c) = jump {
+                    open_jump = Some(c);
+                }
                 for f in st.mcforms.iter().take(5) {
                     ui.horizontal(|ui| {
                         let title = self.forms.get(&f.msg.form_id).map(|x| x.title.clone()).unwrap_or_else(|| "unknown form".into());
-                        ui.label(RichText::new(format!("MCForm {} {}", f.msg.form_id, title)).color(MCF_PURPLE).strong());
+                        ui.label(RichText::new(format!("MCForm {} {}", f.msg.form_id, title)).color(mcf_color(&f.msg.form_id)).strong());
                         ui.label(RichText::new(utc(f.ts)).small());
                         if ui.link("Open form").clicked() {
                             open_form = Some(f.clone());
@@ -1517,6 +1627,82 @@ impl MapApp {
         }
         if let Some(f) = open_form {
             self.form_view = Some((call, f));
+        }
+        if let Some(c) = open_jump {
+            self.center_on(&c);
+            let at = self.map_rect.center();
+            self.select(&c, at);
+        }
+    }
+
+    fn draw_legend(&self, painter: &egui::Painter, rect: Rect, dark: bool, pal: &Palette) {
+        enum Mark {
+            Dot(Color32),
+            Ring(Color32),
+            Hollow,
+            Dash(Color32),
+            Outline(Color32),
+            Diamond,
+            Series,
+        }
+        let mut items: Vec<(Mark, &str)> = vec![
+            (Mark::Dot(kind_color(Kind::Heard, dark)), "I hear"),
+            (Mark::Dot(kind_color(Kind::Mutual, dark)), "Mutual"),
+            (Mark::Ring(HB_GOLD), "Heard via heartbeat"),
+            (Mark::Hollow, "Hollow = licence address (approx.)"),
+        ];
+        if self.s.sr_badges {
+            items.push((Mark::Diamond, "Diamond = sent a StatRep (see CommStat)"));
+        }
+        if self.s.mcf_badges {
+            items.push((Mark::Series, "MCForm, by series (click to read)"));
+        }
+        if self.s.qso_badges {
+            items.push((Mark::Outline(QSO_PINK), "In a QSO (dim after 15 min)"));
+        }
+        if self.s.qso_lines {
+            items.push((Mark::Dash(QSO_TEAL), "QSO between other stations"));
+        }
+        let font = FontId::proportional(12.0);
+        let lg = rect.left_bottom() + Vec2::new(10.0, -10.0);
+        let h = items.len() as f32 * 16.0;
+        // A backing panel keeps the legend readable over map tiles.
+        let panel = Rect::from_min_max(Pos2::new(lg.x - 6.0, lg.y - h - 6.0), Pos2::new(lg.x + 222.0, lg.y + 8.0));
+        painter.rect_filled(panel, CornerRadius::same(5), pal.ocean.gamma_multiply(0.85));
+        let mut y = lg.y - h + 4.0;
+        for (mark, name) in items {
+            let mut tx = lg.x + 16.0;
+            match mark {
+                Mark::Dot(c) => {
+                    painter.circle_filled(Pos2::new(lg.x + 6.0, y), 5.0, c);
+                }
+                Mark::Ring(c) => {
+                    painter.circle_stroke(Pos2::new(lg.x + 6.0, y), 6.5, Stroke::new(1.5, c));
+                }
+                Mark::Hollow => {
+                    painter.circle_stroke(Pos2::new(lg.x + 6.0, y), 4.5, Stroke::new(2.0, pal.place_text));
+                }
+                Mark::Diamond => {
+                    station_point(painter, Pos2::new(lg.x + 6.0, y), 4.5, true, false, pal.place_text, pal.ocean);
+                }
+                Mark::Series => {
+                    for (k, id) in ["1", "3", "5", "7"].iter().enumerate() {
+                        let r = Rect::from_min_size(Pos2::new(lg.x - 1.0 + k as f32 * 7.0, y - 5.0), Vec2::new(6.0, 10.0));
+                        painter.rect_filled(r, CornerRadius::same(1), mcf_color(id));
+                    }
+                    tx = lg.x + 31.0;
+                }
+                Mark::Outline(c) => {
+                    let r = Rect::from_min_size(Pos2::new(lg.x - 1.0, y - 6.0), Vec2::new(14.0, 12.0));
+                    painter.rect_filled(r, CornerRadius::same(3), kind_chip_bg(Kind::Mutual, dark));
+                    painter.rect_stroke(r, CornerRadius::same(3), Stroke::new(2.0, c), egui::StrokeKind::Inside);
+                }
+                Mark::Dash(c) => {
+                    painter.extend(Shape::dashed_line(&[Pos2::new(lg.x - 1.0, y), Pos2::new(lg.x + 13.0, y)], Stroke::new(1.5, c), 4.0, 3.0));
+                }
+            }
+            painter.text(Pos2::new(tx, y), Align2::LEFT_CENTER, name, font.clone(), pal.place_text);
+            y += 16.0;
         }
     }
 

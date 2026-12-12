@@ -62,6 +62,9 @@ pub enum Event {
     Dial(f64),
     /// Text we transmitted (TX.TEXT / TX.FRAME / TX.SENT).
     TxText(String),
+    /// One decoded frame of anyone's message (RX.ACTIVITY): a message's
+    /// first frame starts "FROM: TO …".
+    Activity { text: String, utc_ms: i64 },
     Close,
     Other(String),
 }
@@ -152,6 +155,7 @@ pub fn parse_line(line: &str) -> Option<Event> {
             offset: num(params.get("OFFSET")),
             utc_ms: num(params.get("UTC")) as i64,
         }),
+        "RX.ACTIVITY" => Event::Activity { text: value.clone(), utc_ms: num(params.get("UTC")) as i64 },
         "RX.BAND_ACTIVITY" => {
             let mut list = Vec::new();
             for item in params.values().filter_map(Value::as_object) {

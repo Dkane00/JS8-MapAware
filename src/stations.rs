@@ -77,6 +77,57 @@ pub struct StationView {
     pub statrep: Option<StatRep>,
     /// MCForms this station sent (last 7 days), newest first.
     pub mcforms: Vec<McHeard>,
+    /// Other stations this one worked inside the time window (not us).
+    pub qso_with: Vec<String>,
+}
+
+/// Two other stations working each other (messages heard inside the window).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Qso {
+    /// The two callsigns, in alphabetical order.
+    pub a: String,
+    pub b: String,
+    pub messages: usize,
+    pub last_ts: i64,
+}
+
+/// Other stations working each other inside the window: from band activity
+/// (JS8Call shows us their traffic there) and directed messages. Anything
+/// to or from us is left out — our own contacts are the Mutual lines.
+pub fn qsos(m: &Model, window_ms: i64, now: i64) -> Vec<Qso> {
+    let me = m.my_call.as_str();
+    let cutoff = (now - window_ms).max(m.clear_ms);
+    // Gather (from, to, time) from every source, then count each message
+    // once: the same pair within 30 s is one message heard twice.
+    let mut msgs: Vec<(String, String, i64)> = Vec::new();
+    for b in m.band_text.iter().filter(|b| b.ts >= cutoff) {
+        if let Some((from, to)) = crate::model::message_pair(&b.text) {
+            msgs.push((from, to, b.ts));
+        }
+    }
+    msgs.extend(m.qso_msgs.iter().filter(|q| q.2 >= cutoff).cloned());
+    for d in m.directed.iter().filter(|d| d.ts >= cutoff) {
+        if crate::model::looks_like_call(&d.from) && crate::model::looks_like_call(&d.to) && d.from != d.to {
+            msgs.push((d.from.clone(), d.to.clone(), d.ts));
+        }
+    }
+    msgs.retain(|(f, t, _)| f != me && t != me && base_call(f) != base_call(me) && base_call(t) != base_call(me));
+    msgs.sort_by(|x, y| x.2.cmp(&y.2));
+    let mut last: HashMap<(String, String), i64> = HashMap::new();
+    let mut seen: HashMap<(String, String), Qso> = HashMap::new();
+    for (from, to, ts) in msgs {
+        let prev = last.insert((from.clone(), to.clone()), ts);
+        if prev.is_some_and(|p| ts - p < 30_000) {
+            continue;
+        }
+        let (a, b) = if from < to { (from, to) } else { (to, from) };
+        let e = seen.entry((a.clone(), b.clone())).or_insert(Qso { a, b, messages: 0, last_ts: ts });
+        e.messages += 1;
+        e.last_ts = e.last_ts.max(ts);
+    }
+    let mut v: Vec<Qso> = seen.into_values().collect();
+    v.sort_by(|x, y| y.last_ts.cmp(&x.last_ts));
+    v
 }
 
 /// An MCForm heard from a station.
@@ -225,6 +276,7 @@ pub fn build(m: &Model, window_ms: i64, now: i64) -> Vec<StationView> {
             via_hb: false,
             statrep: None,
             mcforms: Vec::new(),
+            qso_with: Vec::new(),
             dial,
             offset,
             speed,
@@ -283,6 +335,11 @@ pub fn build(m: &Model, window_ms: i64, now: i64) -> Vec<StationView> {
     // ── StatReps (all kept days, not just the window) ──
     let statreps = statreps(m);
     let forms = mcforms(m);
+    let mut partners: HashMap<String, Vec<String>> = HashMap::new();
+    for q in qsos(m, window_ms, now) {
+        partners.entry(q.a.clone()).or_default().push(q.b.clone());
+        partners.entry(q.b).or_default().push(q.a);
+    }
 
     // ── Proof they hear us ──
     let mut hears_me: HashSet<String> = HashSet::new();
@@ -327,6 +384,7 @@ pub fn build(m: &Model, window_ms: i64, now: i64) -> Vec<StationView> {
             v.via_hb = via_hb.contains(v.call.as_str());
             v.statrep = statreps.get(v.call.as_str()).or_else(|| statreps.get(base_call(&v.call))).cloned();
             v.mcforms = forms.get(v.call.as_str()).cloned().unwrap_or_default();
+            v.qso_with = partners.get(v.call.as_str()).cloned().unwrap_or_default();
             if hears_me.contains(&v.call) || hears_me.contains(&b) {
                 v.kind = Kind::Mutual;
             }
@@ -352,6 +410,28 @@ mod tests {
         let mut m = Model::in_memory();
         m.my_call = "W6MZT".into();
         m
+    }
+
+    #[test]
+    fn qsos_between_others_only() {
+        let mut m = model();
+        let now = 10 * H;
+        assert_eq!(crate::model::message_pair("K1ABC: W1AW SNR -05 ♢"), Some(("K1ABC".into(), "W1AW".into())));
+        assert_eq!(crate::model::message_pair("K1ABC: @HB HEARTBEAT FN31"), None);
+        assert_eq!(crate::model::message_pair("K1ABC: W6MZT SNR -05"), Some(("K1ABC".into(), "W6MZT".into())));
+        m.apply(Event::Directed(Directed { from: "K1ABC".into(), to: "W1AW".into(), text: "K1ABC: W1AW HOW COPY?".into(), ..Directed::default() }), now - 60_000);
+        m.apply(Event::Directed(Directed { from: "W1AW".into(), to: "K1ABC".into(), text: "W1AW: K1ABC FB COPY".into(), ..Directed::default() }), now - 30_000);
+        m.apply(Event::Directed(Directed { from: "N2DEF".into(), to: "W6MZT".into(), text: "N2DEF: W6MZT SNR -07".into(), ..Directed::default() }), now - 20_000);
+        // The same message as a live frame counts once; a new one counts.
+        m.apply(Event::Activity { text: "K1ABC: W1AW HOW COPY? ".into(), utc_ms: now - 59_000 }, now);
+        m.apply(Event::Activity { text: "K4XYZ: N5ABC GM ".into(), utc_ms: now - 10_000 }, now);
+        m.apply(Event::Activity { text: "QTH NASHVILLE".into(), utc_ms: now - 9_000 }, now);
+        let q = qsos(&m, H, now);
+        assert_eq!(q.len(), 2);
+        let kw = q.iter().find(|x| x.a == "K1ABC").unwrap();
+        assert_eq!((kw.b.as_str(), kw.messages), ("W1AW", 2));
+        let v = build(&m, H, now);
+        assert_eq!(v.iter().find(|s| s.call == "K1ABC").unwrap().qso_with, vec!["W1AW".to_string()]);
     }
 
     #[test]

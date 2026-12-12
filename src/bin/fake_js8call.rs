@@ -168,16 +168,25 @@ fn serve(conn: TcpStream, band: Arc<Mutex<Band>>, mycall: String, step: Duration
                 band.lock().unwrap().heard(call, grid, off, &text, snr);
                 msgs.push(line("RX.DIRECTED", &text, json!({"FROM": call, "TO": mycall, "CMD": " SNR", "EXTRA": rep, "TEXT": text, "SNR": snr, "DIAL": DIAL, "FREQ": DIAL + off as f64, "OFFSET": off, "UTC": now_ms()})));
             }
+            // Two other stations working each other (band activity only,
+            // as JS8Call shows traffic that isn't to us or our groups).
+            2 => {
+                let (other, _, _, _) = STATIONS[(n + 3) % STATIONS.len()];
+                let text = format!("{call}: {other} HOW COPY? ♢");
+                band.lock().unwrap().heard(call, grid, off, &text, snr);
+                msgs.push(line("RX.ACTIVITY", &format!("{call}: {other} HOW COPY? "), json!({"DIAL": DIAL, "FREQ": DIAL + off as f64, "OFFSET": off, "SNR": snr, "UTC": now_ms()})));
+            }
             // A CommStat StatRep to @MAGNET, from every third station.
             3 if n.is_multiple_of(3) => {
                 let text = format!("{call}: @MAGNET ,{grid},3,T{:02},111111111111,ALL OK,{{&%}}", n % 100);
                 band.lock().unwrap().heard(call, grid, off, &text, snr);
                 msgs.push(line("RX.DIRECTED", &text, json!({"FROM": call, "TO": "@MAGNET", "CMD": "", "GRID": "", "TEXT": text, "SNR": snr, "DIAL": DIAL, "FREQ": DIAL + off as f64, "OFFSET": off, "UTC": now_ms()})));
             }
-            // An MCForm (F!104 Basic Check-in) to @SITREP, from some others.
+            // An MCForm (from four series) to @SITREP, from some others.
             3 if n % 3 == 1 => {
                 let st = ["NJ", "CO", "TX", "IL", "GA"][n % 5];
-                let text = format!("{call}: @SITREP F!104 1{}0 ST[{st}]GR[{grid}] all quiet here #{}", if n % 2 == 0 { "0" } else { "E" }, datecode(now_ms()));
+                let form = ["104", "305", "505", "701"][(n / 3) % 4];
+                let text = format!("{call}: @SITREP F!{form} 1{}0 ST[{st}]GR[{grid}] all quiet here #{}", if n.is_multiple_of(2) { "0" } else { "E" }, datecode(now_ms()));
                 band.lock().unwrap().heard(call, grid, off, &text, snr);
                 msgs.push(line("RX.DIRECTED", &text, json!({"FROM": call, "TO": "@SITREP", "CMD": "", "GRID": "", "TEXT": text, "SNR": snr, "DIAL": DIAL, "FREQ": DIAL + off as f64, "OFFSET": off, "UTC": now_ms()})));
             }
