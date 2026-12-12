@@ -148,6 +148,23 @@ cargo run --release -- [--host 127.0.0.1] [--port 2442] [--console] [--db FILE] 
 - `--db` — data file (default `~/.local/share/JS8-MapAware/mapaware.db`).
 - `--dump` — save every line JS8Call sends, for checking message formats.
 
+## Install (Linux)
+
+```sh
+cargo build --release
+tools/install-linux.sh --desktop
+```
+
+Copies the program to `~/.local/bin/js8-mapaware`, puts the icon in
+`~/.local/share/icons` and adds **JS8-MapAware** to the menu (under Ham Radio /
+Internet); `--desktop` adds a desktop icon too. No sudo needed. Run it again
+after each new build to update; `tools/install-linux.sh --uninstall` removes
+it (settings and data are kept).
+
+The icon is `assets/icon/js8-mapaware.svg` (a station pin sending a signal
+over a night topo map). After changing it, `cargo run --example make_icons`
+redraws the PNG sizes.
+
 ## Test without a radio
 
 ```sh

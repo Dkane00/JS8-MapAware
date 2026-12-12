@@ -144,6 +144,7 @@ fn main() {
             viewport: eframe::egui::ViewportBuilder::default()
                 .with_title("JS8-MapAware")
                 .with_app_id("js8-mapaware")
+                .with_icon(std::sync::Arc::new(window_icon()))
                 .with_inner_size([1280.0, 800.0])
                 .with_min_inner_size([640.0, 400.0]),
             ..Default::default()
@@ -175,5 +176,18 @@ fn main() {
             quiet = 0;
             print(&m, window_ms, &mut lic);
         }
+    }
+}
+
+/// The window / taskbar icon (built into the program).
+fn window_icon() -> eframe::egui::IconData {
+    let png = include_bytes!("../assets/icon/js8-mapaware-256.png");
+    match image::load_from_memory(png) {
+        Ok(img) => {
+            let img = img.into_rgba8();
+            let (width, height) = img.dimensions();
+            eframe::egui::IconData { rgba: img.into_raw(), width, height }
+        }
+        Err(_) => eframe::egui::IconData::default(),
     }
 }

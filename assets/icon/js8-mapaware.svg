@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 120 120">
+  <!-- JS8-MapAware icon: a station pin sending a signal, over a night topo map. -->
+  <rect x="1.5" y="1.5" width="117" height="117" rx="23" fill="#22465c" stroke="#9cc3d6" stroke-width="3"/>
+  <g fill="none" stroke="#3d6a80" stroke-width="1.6">
+    <path d="M3 30 C20 18 40 34 62 26 S100 10 117 20"/>
+    <path d="M3 46 C18 36 36 52 60 44 S98 28 117 38"/>
+    <path d="M3 100 C24 88 44 104 70 94 S104 84 117 92"/>
+    <path d="M8 114 C26 104 48 118 72 110 S106 100 112 106"/>
+    <ellipse cx="92" cy="72" rx="22" ry="13"/>
+    <ellipse cx="92" cy="72" rx="13" ry="7"/>
+    <ellipse cx="24" cy="74" rx="16" ry="10"/>
+  </g>
+  <g fill="none" stroke="#5689a2" stroke-width="2.2">
+    <path d="M3 62 C20 52 40 68 60 60"/>
+    <path d="M117 55 A31 19 0 0 0 61 72 A31 19 0 0 0 117 89"/>
+  </g>
+  <path d="M43 30 A24 24 0 0 1 77 30" stroke="#26c6da" stroke-width="5" fill="none" stroke-linecap="round"/>
+  <path d="M34 21 A36 36 0 0 1 86 21" stroke="#26c6da" stroke-opacity="0.6" stroke-width="5" fill="none" stroke-linecap="round"/>
+  <path d="M60 108 C46 88 38 78 38 64 A22 22 0 0 1 82 64 C82 78 74 88 60 108 Z" fill="#ffa726" stroke="#ffffff" stroke-width="3"/>
+  <circle cx="60" cy="64" r="8" fill="#22465c"/>
+</svg>
