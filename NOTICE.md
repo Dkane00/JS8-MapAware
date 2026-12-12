@@ -19,6 +19,14 @@ built from Spotter's design, so it keeps Spotter's licence and credits KW3KW.
 The built-in map (`assets/basemap.json`) is made from **Natural Earth** data,
 which is in the public domain: <https://www.naturalearthdata.com>
 
+## MCForms form files
+
+`assets/forms/` holds the MCForms form files shipped with JS8Map Spotter 1.76:
+the **JS8Spotter** forms by **KF7MIX** (<https://kf7mix.com>),
+the **@SITREP / SitRepNet** forms by **KN4AM** (<https://www.sitrepnet.com>)
+and others named inside each file. They are included unchanged so MapAware
+can read forms heard on the air; each file keeps its author's notes.
+
 ## Licence data (downloaded by the user, not included)
 
 - US amateur licences: FCC Universal Licensing System, public data.

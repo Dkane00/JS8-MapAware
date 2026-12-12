@@ -177,14 +177,49 @@ pub fn text_grid(text: &str) -> Option<String> {
     if up.contains("HEARING") || up.ends_with("[TX]") {
         return None;
     }
+    // An MCForm: only its grid field counts (answer codes can look like grids).
+    if let Some(f) = crate::mcforms::parse_message(text) {
+        let g = f.fields.iter().find(|(c, _)| c == "GR").map(|(_, v)| grid::clean_grid(v)).unwrap_or_default();
+        return (!g.is_empty()).then_some(g);
+    }
     grid::find_grid_in_text(text)
 }
 
-/// Band activity lines that carry the sender's own grid: heartbeats, CQs
-/// and GRID messages.
+/// A CommStat StatRep found in a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatRepIn {
+    /// The sender's own StatRep.
+    Own,
+    /// A StatRep forwarded for another station (its callsign).
+    Forwarded(String),
+}
+
+/// Is this message a CommStat StatRep? Recognises CommStat's markers:
+/// `{&%}` (own), `{F%}` (forwarded; the original callsign is the field
+/// before the marker), the internet variant `{&%3}`, and the F!304 / F!301
+/// form StatReps. Only that a StatRep was sent is used — the report itself
+/// is CommStat's job.
+pub fn statrep_in(text: &str) -> Option<StatRepIn> {
+    let t = text.replace("{&%3}", "{&%}").replace("{F%3}", "{F%}");
+    if let Some(i) = t.find("{F%}") {
+        let orig = t[..i].trim_end().trim_end_matches(',').rsplit(',').next().unwrap_or("").trim().to_ascii_uppercase();
+        let looks_like_call = (3..=12).contains(&orig.len())
+            && orig.chars().all(|c| c.is_ascii_alphanumeric() || c == '/')
+            && orig.chars().any(|c| c.is_ascii_digit())
+            && orig.chars().any(|c| c.is_ascii_alphabetic());
+        return Some(if looks_like_call { StatRepIn::Forwarded(orig) } else { StatRepIn::Own });
+    }
+    if t.contains("{&%}") || t.contains("F!304") || t.contains("F!301") {
+        return Some(StatRepIn::Own);
+    }
+    None
+}
+
+/// Band activity lines that carry the sender's own grid: heartbeats, CQs,
+/// GRID messages and MCForms with a grid field.
 pub fn band_text_has_grid(text: &str) -> bool {
     let up = text.to_ascii_uppercase();
-    up.contains("HEARTBEAT") || up.contains(" CQ") || up.contains(" GRID ")
+    up.contains("HEARTBEAT") || up.contains(" CQ") || up.contains(" GRID ") || up.contains("GR[")
 }
 
 fn int_text(s: &str) -> Option<i32> {
@@ -701,6 +736,17 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_statreps() {
+        assert_eq!(statrep_in("N0SRCX: @MAGNET ,EM83CV,3,T31,321311111331,GA,{&%}"), Some(StatRepIn::Own));
+        assert_eq!(statrep_in("N0SRCX: @AMRRON ,EM83,3,T31,321311111331,ALL OK,{&%3}"), Some(StatRepIn::Own));
+        assert_eq!(
+            statrep_in("K4RELY: @MAGNET ,EM83CV,3,T31,321311111331,GA,n0srcx,{F%}"),
+            Some(StatRepIn::Forwarded("N0SRCX".into()))
+        );
+        assert_eq!(statrep_in("W6MZT: @HB HEARTBEAT EM78"), None);
+    }
 
     #[test]
     fn clears_only_old_remembered_grids() {

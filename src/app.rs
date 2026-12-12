@@ -6,7 +6,8 @@ use crate::geo;
 use crate::grid;
 use crate::licence::{self, Licences, UpdateState};
 use crate::model::{Model, now_ms};
-use crate::stations::{self, Kind, Loc, StationView};
+use crate::mcforms::{self, Catalog};
+use crate::stations::{self, Kind, Loc, McHeard, StationView};
 use crate::tiles::TileLayer;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Key, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2,
@@ -161,6 +162,36 @@ fn kind_chip_bg(k: Kind, dark: bool) -> Color32 {
 }
 const HB_GOLD: Color32 = Color32::from_rgb(0xff, 0xd7, 0x00);
 const MY_COLOR: Color32 = Color32::from_rgb(0xff, 0x44, 0x22);
+/// The StatRep badge (CommStat's report came in for this station).
+const STATREP_RED: Color32 = Color32::from_rgb(0xe5, 0x39, 0x35);
+
+/// The MCForm badge (click it to read the form).
+const MCF_PURPLE: Color32 = Color32::from_rgb(0x8e, 0x44, 0xad);
+
+/// A small coloured badge with white text, left edge at `left`, centred on `y`.
+fn badge(painter: &egui::Painter, text: &str, color: Color32, left: f32, y: f32, h: f32) -> Rect {
+    let font = FontId::proportional((h * 0.72).max(8.0));
+    let g = painter.layout_no_wrap(text.into(), font, Color32::WHITE);
+    let r = Rect::from_min_size(Pos2::new(left, y - h / 2.0), Vec2::new(g.size().x + 6.0, h));
+    painter.rect_filled(r, CornerRadius::same(3), color);
+    painter.galley(Pos2::new(r.min.x + 3.0, y - g.size().y / 2.0), g, Color32::WHITE);
+    r
+}
+
+/// How wide `badge` will draw `text`.
+fn badge_width(painter: &egui::Painter, text: &str, h: f32) -> f32 {
+    let font = FontId::proportional((h * 0.72).max(8.0));
+    painter.layout_no_wrap(text.into(), font, Color32::WHITE).size().x + 6.0
+}
+
+/// The MCForm badge text: the newest form's number, "+N" for more.
+fn mcf_badge_text(forms: &[McHeard]) -> String {
+    match forms {
+        [] => String::new(),
+        [f] => f.msg.form_id.clone(),
+        [f, rest @ ..] => format!("{} +{}", f.msg.form_id, rest.len()),
+    }
+}
 
 fn kind_name(k: Kind) -> &'static str {
     match k {
@@ -238,6 +269,10 @@ pub struct MapApp {
     lic_state: licence::Shared,
     /// Map tiles (None = built-in map only).
     tiles: Option<TileLayer>,
+    /// MCForms form files (built-in plus the user's forms folder).
+    forms: Catalog,
+    /// The MCForm window: (station, form).
+    form_view: Option<(String, McHeard)>,
     tile_error: String,
     /// Folder dialog result: Some(Some(folder)) chosen, Some(None) cancelled.
     picked: Arc<Mutex<Option<Option<PathBuf>>>>,
@@ -308,6 +343,8 @@ impl MapApp {
             lic: Licences::open(&licence::default_path()),
             lic_path: licence::default_path(),
             lic_state: Arc::new(Mutex::new(UpdateState::Idle)),
+            forms: Catalog::load(&Catalog::default_folder()),
+            form_view: None,
             tiles,
             tile_error,
             picked: Arc::new(Mutex::new(None)),
@@ -637,7 +674,7 @@ impl MapApp {
                 self.win_lic = true;
                 ui.close();
             }
-            if ui.button("Database…").on_hover_text("What's stored, and clearing it").clicked() {
+            if ui.button("Grid Database…").on_hover_text("Heard stations and remembered grids: what's stored, and clearing it").clicked() {
                 self.win_db = true;
                 self.confirm = None;
                 ui.close();
@@ -660,7 +697,7 @@ impl MapApp {
         self.settings_window(ctx, "User Info", |m| &mut m.win_user, Pos2::new(x, y), Self::station_section);
         self.settings_window(ctx, "Map & Colours", |m| &mut m.win_map, Pos2::new(x - 40.0, y + 40.0), Self::map_section);
         self.settings_window(ctx, "Callsign Lookup", |m| &mut m.win_lic, Pos2::new(x - 80.0, y + 80.0), Self::licence_section);
-        self.settings_window(ctx, "Database", |m| &mut m.win_db, Pos2::new(x - 120.0, y + 120.0), Self::database_section);
+        self.settings_window(ctx, "Grid Database", |m| &mut m.win_db, Pos2::new(x - 120.0, y + 120.0), Self::database_section);
     }
 
     fn settings_window(
@@ -1213,6 +1250,8 @@ impl MapApp {
         let mut hits: Vec<(Pos2, String)> = Vec::new();
         // Callsign labels can be clicked too: (label box, dot position, call).
         let mut label_hits: Vec<(Rect, Pos2, String)> = Vec::new();
+        // MCForm badges: a click opens the form itself.
+        let mut badge_hits: Vec<(Rect, String)> = Vec::new();
         for i in &order {
             let p = &self.stations[*i];
             let pos = pos_of(p);
@@ -1236,6 +1275,17 @@ impl MapApp {
                 painter.circle_filled(pos, radius, kind_chip_bg(p.st.kind, dark));
                 painter.circle_stroke(pos, radius - 0.5, Stroke::new(2.0, col));
             }
+            if p.st.statrep.is_some() && !self.s.labels {
+                let c = pos + Vec2::new(radius * 0.8, -radius * 0.8);
+                painter.rect_filled(Rect::from_center_size(c, Vec2::splat(6.0)), CornerRadius::same(1), STATREP_RED);
+                painter.rect_stroke(Rect::from_center_size(c, Vec2::splat(6.0)), CornerRadius::same(1), Stroke::new(1.0, Color32::WHITE), egui::StrokeKind::Outside);
+            }
+            if !p.st.mcforms.is_empty() && !self.s.labels {
+                let c = Rect::from_center_size(pos + Vec2::new(-radius * 0.8, -radius * 0.8), Vec2::splat(6.0));
+                painter.rect_filled(c, CornerRadius::same(1), MCF_PURPLE);
+                painter.rect_stroke(c, CornerRadius::same(1), Stroke::new(1.0, Color32::WHITE), egui::StrokeKind::Outside);
+                badge_hits.push((c.expand(3.0), p.st.call.clone()));
+            }
             hits.push((pos, p.st.call.clone()));
         }
 
@@ -1251,13 +1301,35 @@ impl MapApp {
                     continue;
                 }
                 let g = painter.layout_no_wrap(p.st.call.clone(), font.clone(), pal.chip_text);
-                let r = Rect::from_min_size(pos + Vec2::new(radius + 4.0, -g.size().y / 2.0 - 1.0), g.size() + Vec2::new(8.0, 2.0));
-                if !free(&taken, r) {
+                let mut r = Rect::from_min_size(pos + Vec2::new(radius + 4.0, -g.size().y / 2.0 - 1.0), g.size() + Vec2::new(8.0, 2.0));
+                let sr = p.st.statrep.is_some();
+                let mcf = mcf_badge_text(&p.st.mcforms);
+                let h = r.height();
+                let mut badge_w = 0.0;
+                if sr {
+                    badge_w += badge_width(&painter, "SR", h) + 2.0;
+                }
+                if !mcf.is_empty() {
+                    badge_w += badge_width(&painter, &mcf, h) + 2.0;
+                }
+                let whole = Rect::from_min_max(r.min, r.max + Vec2::new(badge_w, 0.0));
+                if !free(&taken, whole) {
                     continue;
                 }
                 painter.rect_filled(r, CornerRadius::same(3), kind_chip_bg(p.st.kind, dark).gamma_multiply(0.92));
                 painter.rect_stroke(r, CornerRadius::same(3), Stroke::new(1.0, kind_color(p.st.kind, dark)), egui::StrokeKind::Inside);
                 painter.galley(r.min + Vec2::new(4.0, 1.0), g, pal.chip_text);
+                let mut label = r;
+                if sr {
+                    let b = badge(&painter, "SR", STATREP_RED, label.max.x + 2.0, r.center().y, h);
+                    label = label.union(b);
+                }
+                if !mcf.is_empty() {
+                    let b = badge(&painter, &mcf, MCF_PURPLE, label.max.x + 2.0, r.center().y, h);
+                    badge_hits.push((b.expand(1.0), p.st.call.clone()));
+                    label = label.union(b);
+                }
+                r = label;
                 taken.push(r);
                 label_hits.push((r, pos, p.st.call.clone()));
             }
@@ -1280,9 +1352,9 @@ impl MapApp {
             (kind_color(Kind::Mutual, dark), "Mutual"),
         ];
         // A backing panel keeps the legend readable over map tiles.
-        let panel = Rect::from_min_max(Pos2::new(lg.x - 6.0, lg.y - 70.0), Pos2::new(lg.x + 222.0, lg.y + 8.0));
+        let panel = Rect::from_min_max(Pos2::new(lg.x - 6.0, lg.y - 102.0), Pos2::new(lg.x + 222.0, lg.y + 8.0));
         painter.rect_filled(panel, CornerRadius::same(5), pal.ocean.gamma_multiply(0.85));
-        let mut y = lg.y - 60.0;
+        let mut y = lg.y - 92.0;
         for (col, name) in items {
             painter.circle_filled(Pos2::new(lg.x + 6.0, y), 5.0, col);
             painter.text(Pos2::new(lg.x + 16.0, y), Align2::LEFT_CENTER, name, FontId::proportional(12.0), pal.place_text);
@@ -1293,6 +1365,12 @@ impl MapApp {
         y += 16.0;
         painter.circle_stroke(Pos2::new(lg.x + 6.0, y), 4.5, Stroke::new(2.0, pal.place_text));
         painter.text(Pos2::new(lg.x + 16.0, y), Align2::LEFT_CENTER, "Hollow = licence address (approx.)", FontId::proportional(12.0), pal.place_text);
+        y += 16.0;
+        let b = badge(&painter, "SR", STATREP_RED, lg.x - 1.0, y, 13.0);
+        painter.text(Pos2::new(b.max.x + 5.0, y), Align2::LEFT_CENTER, "Sent a StatRep (see CommStat)", FontId::proportional(12.0), pal.place_text);
+        y += 16.0;
+        let b = badge(&painter, "F!", MCF_PURPLE, lg.x - 1.0, y, 13.0);
+        painter.text(Pos2::new(b.max.x + 5.0, y), Align2::LEFT_CENTER, "Sent an MCForm (click to read)", FontId::proportional(12.0), pal.place_text);
 
         // ── Clicks and hover ──
         // A label is drawn over any dot beneath it, so it is checked first.
@@ -1303,18 +1381,31 @@ impl MapApp {
                 .map(|(_, pos, c)| (*pos, c.clone()))
                 .or_else(|| nearest(&hits, p, radius + 6.0))
         };
-        if let Some(hp) = response.hover_pos()
-            && let Some((_, call)) = under(hp)
-        {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            response.clone().on_hover_text(call);
+        let on_badge = |p: Pos2| badge_hits.iter().find(|(r, _)| r.contains(p)).map(|(_, c)| c.clone());
+        if let Some(hp) = response.hover_pos() {
+            if let Some(call) = on_badge(hp) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                let tip = self.stations.iter().find(|p| p.st.call == call).and_then(|p| p.st.mcforms.first()).map(|f| {
+                    format!("{call}: {} {} — click to read", f.msg.form_id, self.forms.get(&f.msg.form_id).map(|x| x.title.as_str()).unwrap_or("(unknown form)"))
+                });
+                response.clone().on_hover_text(tip.unwrap_or(call));
+            } else if let Some((_, call)) = under(hp) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                response.clone().on_hover_text(call);
+            }
         }
         if response.clicked()
             && let Some(cp) = response.interact_pointer_pos()
         {
-            match under(cp) {
-                Some((pos, call)) => self.select(&call, pos),
-                None => self.selected = None,
+            if let Some(call) = on_badge(cp) {
+                if let Some(f) = self.stations.iter().find(|p| p.st.call == call).and_then(|p| p.st.mcforms.first()).cloned() {
+                    self.form_view = Some((call, f));
+                }
+            } else {
+                match under(cp) {
+                    Some((pos, call)) => self.select(&call, pos),
+                    None => self.selected = None,
+                }
             }
         }
     }
@@ -1329,6 +1420,7 @@ impl MapApp {
         let now = now_ms();
         let history = self.history(&call);
         let mut open = true;
+        let mut open_form: Option<McHeard> = None;
         egui::Window::new(RichText::new(&call).strong().monospace().size(16.0))
             .id(egui::Id::new("station_popup"))
             .open(&mut open)
@@ -1342,6 +1434,26 @@ impl MapApp {
                         ui.label(RichText::new("· via heartbeat").color(if dark { HB_GOLD } else { Color32::from_rgb(0xb0, 0x80, 0x00) }));
                     }
                 });
+                if let Some(sr) = &st.statrep {
+                    let mut text = format!("StatRep received {} ({})", utc(sr.ts), age(now - sr.ts));
+                    if sr.count > 1 {
+                        text += &format!(" — {} in the last 7 days", sr.count);
+                    }
+                    if let Some(v) = &sr.via {
+                        text += &format!("\nforwarded by {v}");
+                    }
+                    ui.label(RichText::new(text).color(STATREP_RED).strong()).on_hover_text("Open CommStat to read it.");
+                }
+                for f in st.mcforms.iter().take(5) {
+                    ui.horizontal(|ui| {
+                        let title = self.forms.get(&f.msg.form_id).map(|x| x.title.clone()).unwrap_or_else(|| "unknown form".into());
+                        ui.label(RichText::new(format!("MCForm {} {}", f.msg.form_id, title)).color(MCF_PURPLE).strong());
+                        ui.label(RichText::new(utc(f.ts)).small());
+                        if ui.link("Open form").clicked() {
+                            open_form = Some(f.clone());
+                        }
+                    });
+                }
                 egui::Grid::new("station_grid").num_columns(2).spacing([12.0, 3.0]).show(ui, |ui| {
                     ui.label("Location");
                     let day = |ts: i64| chrono::DateTime::from_timestamp_millis(ts).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default();
@@ -1403,6 +1515,108 @@ impl MapApp {
         if !open {
             self.selected = None;
         }
+        if let Some(f) = open_form {
+            self.form_view = Some((call, f));
+        }
+    }
+
+    /// The MCForm window: the form decoded against its form file.
+    fn form_window(&mut self, ctx: &egui::Context) {
+        let Some((call, f)) = self.form_view.clone() else { return };
+        let form = self.forms.get(&f.msg.form_id).cloned();
+        let folder = self.forms.folder.clone();
+        let title = form.as_ref().map(|x| x.title.clone()).unwrap_or_else(|| "Unknown form".into());
+        let mut open = true;
+        let max_h = (self.map_rect.height() - 80.0).max(200.0);
+        egui::Window::new(RichText::new(format!("{call} — {} {title}", f.msg.form_id)).strong())
+            .id(egui::Id::new("mcform_window"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(460.0)
+            .default_pos(Pos2::new(self.map_rect.left() + 60.0, self.map_rect.top() + 20.0))
+            .show(ctx, |ui| {
+                egui::Grid::new("mcf_head").num_columns(2).spacing([12.0, 3.0]).show(ui, |ui| {
+                    ui.label("From");
+                    ui.label(RichText::new(&call).strong().monospace());
+                    ui.end_row();
+                    ui.label("Heard");
+                    ui.label(format!("{}  ({})", utc(f.ts), age(now_ms() - f.ts)));
+                    ui.end_row();
+                    if let Some(t) = mcforms::datecode_ms(&f.msg.datecode, f.ts) {
+                        ui.label("Filled in");
+                        let days = (f.ts - t) / 86_400_000;
+                        let note = if days >= 1 { format!("  — {days} day{} before it was heard", if days == 1 { "" } else { "s" }) } else { String::new() };
+                        ui.label(format!("{}{note}", utc(t)));
+                        ui.end_row();
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
+                    match &form {
+                        Some(form) => {
+                            let d = mcforms::decode(form, &f.msg);
+                            let filled: Vec<_> = d.fields.iter().filter(|x| !x.2.is_empty()).collect();
+                            if !filled.is_empty() {
+                                egui::Grid::new("mcf_fields").num_columns(2).spacing([12.0, 3.0]).show(ui, |ui| {
+                                    for (code, label, value) in filled {
+                                        let name = if label.is_empty() { code.clone() } else { label.clone() };
+                                        ui.label(RichText::new(name).weak());
+                                        ui.label(RichText::new(value).strong());
+                                        ui.end_row();
+                                    }
+                                });
+                                ui.add_space(6.0);
+                            }
+                            let mut section = String::new();
+                            for (sec, q, code, a, ok) in &d.answers {
+                                if !sec.is_empty() && *sec != section {
+                                    section = sec.clone();
+                                    ui.add_space(4.0);
+                                    ui.label(RichText::new(sec).strong().size(15.0));
+                                }
+                                ui.label(RichText::new(q).weak());
+                                let text = RichText::new(format!("{code}  {a}"));
+                                ui.label(if *ok { text.strong() } else { text.color(STATREP_RED) });
+                                ui.add_space(2.0);
+                            }
+                            for p in &d.problems {
+                                ui.label(RichText::new(format!("⚠ {p}")).color(STATREP_RED));
+                            }
+                        }
+                        None => {
+                            ui.label(format!("MapAware doesn't have the form file for {}. Put it in the forms folder to read this form.", f.msg.form_id));
+                            if !f.msg.answers.is_empty() {
+                                ui.label(format!("Answer codes: {}", f.msg.answers));
+                            }
+                            for (code, value) in &f.msg.fields {
+                                ui.label(format!("{code}: {value}"));
+                            }
+                        }
+                    }
+                    if !f.msg.comment.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Comment").weak());
+                        ui.label(RichText::new(&f.msg.comment).strong());
+                    }
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(format!("As heard: {}", f.text.trim_end_matches('♢').trim())).small().weak().monospace());
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.small_button("Station info").clicked() {
+                        let at = self.map_rect.center();
+                        self.select(&call, at);
+                    }
+                    if ui.small_button("Open forms folder").on_hover_text(format!("Add or update a form by putting its .txt file in\n{}\n(read when MapAware starts)", folder.display())).clicked() {
+                        let _ = std::fs::create_dir_all(&folder);
+                        open_folder(&folder);
+                    }
+                });
+            });
+        if !open {
+            self.form_view = None;
+        }
     }
 
     /// Up to 8 recent lines sent by or to a station, newest first.
@@ -1414,6 +1628,17 @@ impl MapApp {
         }
         for b in m.band_text.iter().rev().filter(|b| b.call == call).take(20) {
             v.push((b.ts, b.text.trim().to_string()));
+        }
+        for (_, text) in v.iter_mut() {
+            match crate::model::statrep_in(text) {
+                Some(crate::model::StatRepIn::Own) => *text = "StatRep (see CommStat)".into(),
+                Some(crate::model::StatRepIn::Forwarded(c)) => *text = format!("StatRep forwarded for {c} (see CommStat)"),
+                None => {
+                    if let Some(f) = mcforms::parse_message(text) {
+                        *text = format!("MCForm {} {}", f.form_id, self.forms.get(&f.form_id).map(|x| x.title.as_str()).unwrap_or(""));
+                    }
+                }
+            }
         }
         v.sort_by(|a, b| b.0.cmp(&a.0));
         v.dedup_by(|a, b| a.1 == b.1 && (a.0 - b.0).abs() < 120_000);
@@ -1482,6 +1707,7 @@ impl eframe::App for MapApp {
         egui::CentralPanel::no_frame().show(ui, |ui| self.draw_map(ui));
         let ctx = ui.ctx().clone();
         self.popup(&ctx);
+        self.form_window(&ctx);
         self.settings_windows(&ctx);
     }
 

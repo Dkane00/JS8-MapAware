@@ -56,6 +56,17 @@ fn line(kind: &str, value: &str, params: Value) -> String {
     format!("{}\n", json!({"type": kind, "value": value, "params": params}))
 }
 
+/// MCForms "#MDHm" fill-in time code for a moment (UTC).
+fn datecode(ms: i64) -> String {
+    use chrono::{Datelike, Timelike};
+    let t = chrono::DateTime::from_timestamp_millis(ms).unwrap();
+    let l = |v: u32| char::from(b'A' + v as u8);
+    let day = if t.day() <= 26 { l(t.day() - 1) } else { char::from(b'0' + (t.day() - 27) as u8) };
+    let m = t.minute() / 2;
+    let min = if m < 26 { l(m) } else { char::from(b'0' + (m - 26) as u8) };
+    format!("{}{}{}{}", l(t.month() - 1), day, l(t.hour()), min)
+}
+
 fn main() {
     let mut port = 2443u16;
     let mut mycall = "W6MZT".to_string();
@@ -156,6 +167,19 @@ fn serve(conn: TcpStream, band: Arc<Mutex<Band>>, mycall: String, step: Duration
                 let text = format!("{call}: {mycall} SNR {rep}");
                 band.lock().unwrap().heard(call, grid, off, &text, snr);
                 msgs.push(line("RX.DIRECTED", &text, json!({"FROM": call, "TO": mycall, "CMD": " SNR", "EXTRA": rep, "TEXT": text, "SNR": snr, "DIAL": DIAL, "FREQ": DIAL + off as f64, "OFFSET": off, "UTC": now_ms()})));
+            }
+            // A CommStat StatRep to @MAGNET, from every third station.
+            3 if n.is_multiple_of(3) => {
+                let text = format!("{call}: @MAGNET ,{grid},3,T{:02},111111111111,ALL OK,{{&%}}", n % 100);
+                band.lock().unwrap().heard(call, grid, off, &text, snr);
+                msgs.push(line("RX.DIRECTED", &text, json!({"FROM": call, "TO": "@MAGNET", "CMD": "", "GRID": "", "TEXT": text, "SNR": snr, "DIAL": DIAL, "FREQ": DIAL + off as f64, "OFFSET": off, "UTC": now_ms()})));
+            }
+            // An MCForm (F!104 Basic Check-in) to @SITREP, from some others.
+            3 if n % 3 == 1 => {
+                let st = ["NJ", "CO", "TX", "IL", "GA"][n % 5];
+                let text = format!("{call}: @SITREP F!104 1{}0 ST[{st}]GR[{grid}] all quiet here #{}", if n % 2 == 0 { "0" } else { "E" }, datecode(now_ms()));
+                band.lock().unwrap().heard(call, grid, off, &text, snr);
+                msgs.push(line("RX.DIRECTED", &text, json!({"FROM": call, "TO": "@SITREP", "CMD": "", "GRID": "", "TEXT": text, "SNR": snr, "DIAL": DIAL, "FREQ": DIAL + off as f64, "OFFSET": off, "UTC": now_ms()})));
             }
             _ => {}
         }

@@ -31,7 +31,7 @@ See [NOTICE.md](NOTICE.md).
   together; a folder without them is read as `z/x/y.png` / `.jpg` tiles.
   Missing zoom levels are filled by scaling up the nearest lower-zoom tile.
   The folder is remembered; switch back to the built-in map any time.
-- Next: traffic (StatReps, forms, QSO lines, message log).
+- Phase 4 (started): StatRep badges, MCForms (badge + decoded form window). Next: QSO lines, message log.
 
 ## Licence data
 
@@ -66,9 +66,23 @@ The **Settings** menu opens a small window for each group:
 - **Map & Colours…** — built-in map or map tiles, the tile folder, darker
   tiles in the dark theme, and Auto / Dark / Light colours.
 - **Callsign Lookup…** — download, update or delete the FCC / ISED data.
-- **Database…** — how much is stored, clear the heard stations or the
+- **Grid Database…** — how much is stored, clear the heard stations or the
   remembered grids (all of them, or only those not heard for 3 months,
   6 months, 1 year, 1 year 6 months or 2 years), and open the data folder.
+
+A red **SR** badge on a callsign means a CommStat StatRep came in for that
+station in the last 7 days (with labels off, a small red corner on its dot).
+The station info says when, and who forwarded it if it came second-hand.
+MapAware doesn't show the report itself — read it in CommStat.
+
+A purple **F!104** badge means the station sent an MCForm (JS8Spotter /
+SitRepNet micro form; with labels off, a small purple corner on its dot).
+**Click the badge to read the form** — MapAware decodes it against the form
+file and shows each question with its answer, the typed fields, the comment
+and when it was filled in. The station info lists the station's forms with an
+**Open form** link. 34 forms are built in; to add or update one, put its
+`.txt` file in `~/.local/share/JS8-MapAware/forms` (read when MapAware
+starts — the form window's **Open forms folder** button opens it).
 
 Hover over your callsign to see JS8Call's frequency: only stations on that
 band are shown.

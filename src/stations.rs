@@ -73,6 +73,94 @@ pub struct StationView {
     pub first_seen: i64,
     pub last_seen: i64,
     pub decodes: usize,
+    /// A CommStat StatRep came in for this station (last 7 days).
+    pub statrep: Option<StatRep>,
+    /// MCForms this station sent (last 7 days), newest first.
+    pub mcforms: Vec<McHeard>,
+}
+
+/// An MCForm heard from a station.
+#[derive(Debug, Clone, PartialEq)]
+pub struct McHeard {
+    pub ts: i64,
+    pub msg: crate::mcforms::Message,
+    /// The text as heard.
+    pub text: String,
+}
+
+/// That a station sent a StatRep — not its contents (that's CommStat's job).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatRep {
+    /// When the latest one came in.
+    pub ts: i64,
+    /// How many in the last 7 days.
+    pub count: usize,
+    /// Forwarded by this station (for the latest), if it wasn't heard direct.
+    pub via: Option<String>,
+}
+
+/// Callsign -> StatRep, from messages and band text. The same StatRep seen
+/// in both (or repeated within 2 minutes) counts once.
+fn statreps(m: &Model) -> HashMap<String, StatRep> {
+    let mut hits: Vec<(String, i64, Option<String>)> = Vec::new();
+    let texts = m.directed.iter().map(|d| (&d.from, &d.text, d.ts)).chain(m.band_text.iter().map(|b| (&b.call, &b.text, b.ts)));
+    for (from, text, ts) in texts {
+        match crate::model::statrep_in(text) {
+            Some(crate::model::StatRepIn::Own) => hits.push((from.clone(), ts, None)),
+            Some(crate::model::StatRepIn::Forwarded(orig)) => hits.push((orig, ts, Some(from.clone()))),
+            None => {}
+        }
+    }
+    hits.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut out: HashMap<String, StatRep> = HashMap::new();
+    for (call, ts, via) in hits {
+        match out.get_mut(&call) {
+            Some(e) if ts - e.ts < 120_000 => {
+                if via.is_none() {
+                    e.via = None; // heard direct as well
+                }
+            }
+            Some(e) => {
+                e.ts = ts;
+                e.count += 1;
+                e.via = via;
+            }
+            None => {
+                out.insert(call, StatRep { ts, count: 1, via });
+            }
+        }
+    }
+    out
+}
+
+/// Callsign -> MCForms heard, newest first. The same form (same number and
+/// fill-in time, or within 10 minutes when it has none) counts once; the
+/// longest copy is kept, in case one lost its end on the air.
+fn mcforms(m: &Model) -> HashMap<String, Vec<McHeard>> {
+    let mut out: HashMap<String, Vec<McHeard>> = HashMap::new();
+    let texts = m.directed.iter().map(|d| (&d.from, &d.text, d.ts)).chain(m.band_text.iter().map(|b| (&b.call, &b.text, b.ts)));
+    for (from, text, ts) in texts {
+        let Some(msg) = crate::mcforms::parse_message(text) else { continue };
+        let list = out.entry(from.clone()).or_default();
+        let same = list.iter_mut().find(|h| {
+            h.msg.form_id == msg.form_id
+                && if msg.datecode.is_empty() || h.msg.datecode.is_empty() { (h.ts - ts).abs() < 600_000 } else { h.msg.datecode == msg.datecode }
+        });
+        match same {
+            Some(h) => {
+                if text.len() > h.text.len() {
+                    h.msg = msg;
+                    h.text = text.clone();
+                }
+                h.ts = h.ts.max(ts);
+            }
+            None => list.push(McHeard { ts, msg, text: text.clone() }),
+        }
+    }
+    for list in out.values_mut() {
+        list.sort_by(|a, b| b.ts.cmp(&a.ts));
+    }
+    out
 }
 
 /// "W3PRTX/P" -> "W3PRTX": the same operator, portable or mobile.
@@ -135,6 +223,8 @@ pub fn build(m: &Model, window_ms: i64, now: i64) -> Vec<StationView> {
             snr_rx: snr,
             snr_tx: None,
             via_hb: false,
+            statrep: None,
+            mcforms: Vec::new(),
             dial,
             offset,
             speed,
@@ -190,6 +280,10 @@ pub fn build(m: &Model, window_ms: i64, now: i64) -> Vec<StationView> {
         }
     }
 
+    // ── StatReps (all kept days, not just the window) ──
+    let statreps = statreps(m);
+    let forms = mcforms(m);
+
     // ── Proof they hear us ──
     let mut hears_me: HashSet<String> = HashSet::new();
     let mut snr_of_me: HashMap<String, (i64, i32)> = HashMap::new();
@@ -231,6 +325,8 @@ pub fn build(m: &Model, window_ms: i64, now: i64) -> Vec<StationView> {
             }
             v.latlon = grid::grid_to_latlon(&v.grid);
             v.via_hb = via_hb.contains(v.call.as_str());
+            v.statrep = statreps.get(v.call.as_str()).or_else(|| statreps.get(base_call(&v.call))).cloned();
+            v.mcforms = forms.get(v.call.as_str()).cloned().unwrap_or_default();
             if hears_me.contains(&v.call) || hears_me.contains(&b) {
                 v.kind = Kind::Mutual;
             }
@@ -256,6 +352,39 @@ mod tests {
         let mut m = Model::in_memory();
         m.my_call = "W6MZT".into();
         m
+    }
+
+    #[test]
+    fn mcforms_kept_once_newest_first() {
+        let mut m = model();
+        let now = 10 * H;
+        let f = "N2TEST: @SITREP F!104 100 ST[NJ]GR[FN20] #LLBK";
+        m.apply(Event::Directed(Directed { from: "N2TEST".into(), to: "@SITREP".into(), text: f.into(), ..Directed::default() }), now - 50_000);
+        m.apply(Event::Directed(Directed { from: "N2TEST".into(), to: "@SITREP".into(), text: f.into(), ..Directed::default() }), now - 40_000);
+        let g = "N2TEST: @SITREP F!305 12 GR[FN20] #LLBM";
+        m.apply(Event::Directed(Directed { from: "N2TEST".into(), to: "@SITREP".into(), text: g.into(), ..Directed::default() }), now - 30_000);
+        let v = build(&m, H, now);
+        let n2 = v.iter().find(|s| s.call == "N2TEST").unwrap();
+        assert_eq!(n2.mcforms.iter().map(|h| h.msg.form_id.as_str()).collect::<Vec<_>>(), vec!["F!305", "F!104"]);
+    }
+
+    #[test]
+    fn statreps_marked_once_and_forwarded() {
+        let mut m = model();
+        let now = 10 * H;
+        let sr = "N0SRCX: @MAGNET ,EM83CV,3,T31,321311111331,GA,{&%}";
+        m.apply(Event::Directed(Directed { from: "N0SRCX".into(), to: "@MAGNET".into(), text: sr.into(), snr: -5.0, ..Directed::default() }), now - 60_000);
+        // The same StatRep again a moment later counts once.
+        m.apply(Event::Directed(Directed { from: "N0SRCX".into(), to: "@MAGNET".into(), text: sr.into(), snr: -5.0, ..Directed::default() }), now - 30_000);
+        let fwd = "K4RELY: @MAGNET ,EM73,3,T32,111111111111,OK,N4FWDX,{F%}";
+        m.apply(Event::Directed(Directed { from: "K4RELY".into(), to: "@MAGNET".into(), text: fwd.into(), snr: -9.0, ..Directed::default() }), now - 20_000);
+        m.apply(Event::Spot(Heard { call: "N4FWDX".into(), snr: -12.0, ..Heard::default() }), now - 10_000);
+        let v = build(&m, H, now);
+        let n0 = v.iter().find(|s| s.call == "N0SRCX").unwrap();
+        assert_eq!(n0.statrep.as_ref().map(|s| (s.count, s.via.clone())), Some((1, None)));
+        let kn = v.iter().find(|s| s.call == "N4FWDX").unwrap();
+        assert_eq!(kn.statrep.as_ref().and_then(|s| s.via.clone()), Some("K4RELY".into()));
+        assert!(v.iter().find(|s| s.call == "K4RELY").unwrap().statrep.is_none());
     }
 
     #[test]
