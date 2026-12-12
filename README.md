@@ -33,6 +33,11 @@ See [NOTICE.md](NOTICE.md).
   The folder is remembered; switch back to the built-in map any time.
 - Phase 4 (started): StatRep diamonds, MCForms (badge + decoded form window), QSO lines between other stations, message log, group colors and group filter. Phase 4 done.
 
+## User manual
+
+[docs/JS8-MapAware-User-Manual.pdf](docs/JS8-MapAware-User-Manual.pdf) (20 pages,
+with screenshots).
+
 ## Licence data
 
 Open **Settings → Callsign Lookup…** and click **Download** (or run
@@ -172,8 +177,9 @@ cargo run --bin fake_js8call -- --port 2443 --fast
 cargo run -- --port 2443 --db /tmp/test.db
 ```
 
-`fake_js8call` plays made-up stations (heartbeats, CQs, SNR reports) and
-prints any request it doesn't expect.
+`fake_js8call` plays made-up stations (heartbeats, CQs, SNR reports, StatReps,
+MCForms, QSOs) and prints any request it doesn't expect. `--demo` gives each
+station one fixed role, for screenshots.
 
 `cargo test` runs the unit tests. Note it does not rebuild the program
 itself: run `cargo build` before trying a change.

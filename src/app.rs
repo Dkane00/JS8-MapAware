@@ -349,6 +349,15 @@ fn age(ms: i64) -> String {
     }
 }
 
+/// A path with the home folder shown as "~" (shorter, and doesn't show
+/// the user's name).
+fn home_short(p: &std::path::Path) -> String {
+    match dirs::home_dir().and_then(|h| p.strip_prefix(h).ok().map(|r| r.to_path_buf())) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => p.display().to_string(),
+    }
+}
+
 fn utc(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms)
         .map(|t| t.format("%Y-%m-%d %H:%MZ").to_string())
@@ -996,7 +1005,7 @@ impl MapApp {
             ui.radio_value(&mut self.s.use_tiles, true, label);
         });
         if let Some(t) = &self.tiles {
-            ui.label(RichText::new(format!("{}, zoom {}–{}\n{}", t.info.what, t.info.min_z, t.info.max_z, t.folder.display())).small().weak());
+            ui.label(RichText::new(format!("{}, zoom {}–{}\n{}", t.info.what, t.info.min_z, t.info.max_z, home_short(&t.folder))).small().weak());
         }
         if !self.tile_error.is_empty() {
             ui.label(RichText::new(&self.tile_error).small().color(Color32::from_rgb(0xe8, 0x40, 0x60)));
@@ -1064,7 +1073,7 @@ impl MapApp {
                     ui.label(format!("{} calls, file of {}", i.ised_count, i.ised_date));
                     ui.end_row();
                     ui.label("Stored");
-                    ui.label(format!("{} — {}", mb(size), self.lic_path.display()));
+                    ui.label(format!("{} — {}", mb(size), home_short(&self.lic_path)));
                     ui.end_row();
                 });
                 ui.label(RichText::new("The FCC renews its file every Sunday; it's only downloaded when you ask.").small().weak());
@@ -1228,7 +1237,7 @@ impl MapApp {
             ui.end_row();
             ui.label("Stored");
             match &st.path {
-                Some(p) => ui.label(format!("{} — {}", mb(st.bytes), p.display())),
+                Some(p) => ui.label(format!("{} — {}", mb(st.bytes), home_short(p))),
                 None => ui.label("in memory only"),
             };
             ui.end_row();
@@ -2207,7 +2216,7 @@ impl MapApp {
                         let at = self.map_rect.center();
                         self.select(&call, at);
                     }
-                    if ui.small_button("Open forms folder").on_hover_text(format!("Add or update a form by putting its .txt file in\n{}\n(read when MapAware starts)", folder.display())).clicked() {
+                    if ui.small_button("Open forms folder").on_hover_text(format!("Add or update a form by putting its .txt file in\n{}\n(read when MapAware starts)", home_short(&folder))).clicked() {
                         let _ = std::fs::create_dir_all(&folder);
                         open_folder(&folder);
                     }

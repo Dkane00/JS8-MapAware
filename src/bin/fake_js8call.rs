@@ -1,6 +1,6 @@
 //! A pretend JS8Call for testing JS8-MapAware without a radio.
 //!
-//!   fake-js8call [--port 2443] [--mycall W6MZT] [--fast]
+//!   fake-js8call [--port 2443] [--mycall W6DEMO] [--fast] [--demo]
 //!
 //! It listens like JS8Call's TCP API and plays out made-up stations:
 //! heartbeats with grids, plain spots, SNR reports to "my" call (mutual), a
@@ -24,10 +24,10 @@ const STATIONS: &[(&str, &str, i32, i32)] = &[
     ("N2TEST", "FN20", -15, 1210),
     ("W3DEMO", "", -4, 1330),
     ("K4MOCK", "EM73", -11, 1495),
-    ("N5SIM", "EM12KX", -19, 1620),
+    ("N5SIMU", "EM12KX", -19, 1620),
     ("W7FAUX", "DN31", -2, 1780),
     ("K9DUMY", "EN52", 3, 1905),
-    ("AB0TRY", "DM79", -21, 2040),
+    ("W0TRYX", "DM79", -21, 2040),
 ];
 
 fn now_ms() -> i64 {
@@ -67,18 +67,70 @@ fn datecode(ms: i64) -> String {
     format!("{}{}{}{}", l(t.month() - 1), day, l(t.hour()), min)
 }
 
+/// What a made-up station sends on one turn.
+enum Ev {
+    Hb,
+    Cq,
+    SnrToMe,
+    Qso(&'static str),
+    StatRep,
+    McForm(&'static str),
+    Group,
+}
+
+/// The event for step `n`. Normally a mix that soon gives every station
+/// everything; with `--demo` each station keeps one role, so the map shows
+/// a realistic mix (for screenshots).
+fn pick(n: usize, demo: bool) -> Option<Ev> {
+    if demo {
+        use Ev::*;
+        let roles: [&[Ev]; 8] = [
+            &[Hb, SnrToMe, StatRep, Cq],             // K1FAKE: mutual, StatRep
+            &[Cq, SnrToMe, McForm("104"), Qso("K4MOCK")], // N2TEST: mutual, form, QSO
+            &[Cq],                                   // W3DEMO: no grid
+            &[Cq, Qso("N2TEST"), Cq],                // K4MOCK: heard, QSO
+            &[Hb, SnrToMe, McForm("305"), Hb],       // N5SIMU: mutual, form
+            &[Cq],                                   // W7FAUX: heard only
+            &[Hb, SnrToMe, Group, Hb],               // K9DUMY: mutual, group message
+            &[Hb, McForm("701"), StatRep, Hb],       // W0TRYX: heard, form, StatRep
+        ];
+        let r = roles[n % STATIONS.len()];
+        let e = &r[(n / STATIONS.len()) % r.len()];
+        return Some(match e {
+            Hb => Hb,
+            Cq => Cq,
+            SnrToMe => SnrToMe,
+            Qso(o) => Qso(o),
+            StatRep => StatRep,
+            McForm(f) => McForm(f),
+            Group => Group,
+        });
+    }
+    match (n + n / STATIONS.len()) % 4 {
+        0 => Some(Ev::Hb),
+        1 => Some(Ev::Cq),
+        2 if !n.is_multiple_of(3) => Some(Ev::SnrToMe),
+        2 => Some(Ev::Qso(STATIONS[(n + 3) % STATIONS.len()].0)),
+        3 if n.is_multiple_of(3) => Some(Ev::StatRep),
+        3 if n % 3 == 1 => Some(Ev::McForm(["104", "305", "505", "701"][(n / 3) % 4])),
+        _ => None,
+    }
+}
+
 fn main() {
     let mut port = 2443u16;
-    let mut mycall = "W6MZT".to_string();
+    let mut mycall = "W6DEMO".to_string();
     let mut step = Duration::from_secs(6);
+    let mut demo = false;
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
         match k.as_str() {
             "--port" => port = it.next().and_then(|v| v.parse().ok()).expect("--port number"),
             "--mycall" => mycall = it.next().expect("--mycall CALL").to_uppercase(),
             "--fast" => step = Duration::from_millis(300),
+            "--demo" => demo = true,
             _ => {
-                eprintln!("fake-js8call [--port 2443] [--mycall W6MZT] [--fast]");
+                eprintln!("fake-js8call [--port 2443] [--mycall W6DEMO] [--fast] [--demo]");
                 std::process::exit(2)
             }
         }
@@ -89,11 +141,11 @@ fn main() {
     for conn in listener.incoming().flatten() {
         let band = band.clone();
         let mycall = mycall.clone();
-        thread::spawn(move || serve(conn, band, mycall, step));
+        thread::spawn(move || serve(conn, band, mycall, step, demo));
     }
 }
 
-fn serve(conn: TcpStream, band: Arc<Mutex<Band>>, mycall: String, step: Duration) {
+fn serve(conn: TcpStream, band: Arc<Mutex<Band>>, mycall: String, step: Duration, demo: bool) {
     println!("client connected");
     let out = Arc::new(Mutex::new(conn.try_clone().unwrap()));
     // Answer requests.
@@ -107,7 +159,7 @@ fn serve(conn: TcpStream, band: Arc<Mutex<Band>>, mycall: String, step: Duration
                 let kind = v["type"].as_str().unwrap_or("");
                 let reply = match kind {
                     "STATION.GET_CALLSIGN" => line("STATION.CALLSIGN", &mycall, json!({})),
-                    "STATION.GET_GRID" => line("STATION.GRID", "CM87", json!({})),
+                    "STATION.GET_GRID" => line("STATION.GRID", "EM48", json!({})),
                     "STATION.GET_INFO" => line("STATION.INFO", "", json!({})),
                     "RIG.GET_FREQ" => line("RIG.FREQ", "", json!({"DIAL": DIAL, "FREQ": DIAL + 1500.0, "OFFSET": 1500})),
                     "RX.GET_BAND_ACTIVITY" => {
@@ -147,22 +199,22 @@ fn serve(conn: TcpStream, band: Arc<Mutex<Band>>, mycall: String, step: Duration
         let (call, grid, snr, off) = STATIONS[n % STATIONS.len()];
         let snr = snr + (n as i32 % 5) - 2;
         let mut msgs = Vec::new();
-        match (n + n / STATIONS.len()) % 4 {
+        match pick(n, demo) {
             // Heartbeat: RX.DIRECTED to @HB plus a spot.
-            0 => {
+            Some(Ev::Hb) => {
                 let text = format!("{call}: @HB HEARTBEAT {grid}").trim().to_string();
                 band.lock().unwrap().heard(call, grid, off, &text, snr);
                 msgs.push(line("RX.DIRECTED", &text, json!({"FROM": call, "TO": "@HB", "CMD": " HEARTBEAT", "GRID": grid, "TEXT": text, "SNR": snr, "DIAL": DIAL, "FREQ": DIAL + off as f64, "OFFSET": off, "UTC": now_ms()})));
                 msgs.push(line("RX.SPOT", "", json!({"CALL": call, "GRID": grid, "SNR": snr, "DIAL": DIAL, "FREQ": DIAL + off as f64, "OFFSET": off})));
             }
             // Plain spot (CQ).
-            1 => {
+            Some(Ev::Cq) => {
                 let text = format!("{call}: @ALLCALL CQ CQ {grid}").trim().to_string();
                 band.lock().unwrap().heard(call, grid, off, &text, snr);
                 msgs.push(line("RX.SPOT", "", json!({"CALL": call, "GRID": grid, "SNR": snr, "DIAL": DIAL, "FREQ": DIAL + off as f64, "OFFSET": off})));
             }
             // SNR report to me, only from some stations -> they become mutual.
-            2 if !n.is_multiple_of(3) => {
+            Some(Ev::SnrToMe) => {
                 let rep = format!("{:+03}", -20 + (n as i32 % 15));
                 let text = format!("{call}: {mycall} SNR {rep}");
                 band.lock().unwrap().heard(call, grid, off, &text, snr);
@@ -170,27 +222,31 @@ fn serve(conn: TcpStream, band: Arc<Mutex<Band>>, mycall: String, step: Duration
             }
             // Two other stations working each other (band activity only,
             // as JS8Call shows traffic that isn't to us or our groups).
-            2 => {
-                let (other, _, _, _) = STATIONS[(n + 3) % STATIONS.len()];
+            Some(Ev::Qso(other)) => {
                 let text = format!("{call}: {other} HOW COPY? ♢");
                 band.lock().unwrap().heard(call, grid, off, &text, snr);
                 msgs.push(line("RX.ACTIVITY", &format!("{call}: {other} HOW COPY? "), json!({"DIAL": DIAL, "FREQ": DIAL + off as f64, "OFFSET": off, "SNR": snr, "UTC": now_ms()})));
             }
             // A CommStat StatRep to @MAGNET, from every third station.
-            3 if n.is_multiple_of(3) => {
+            Some(Ev::StatRep) => {
                 let text = format!("{call}: @MAGNET ,{grid},3,T{:02},111111111111,ALL OK,{{&%}}", n % 100);
                 band.lock().unwrap().heard(call, grid, off, &text, snr);
                 msgs.push(line("RX.DIRECTED", &text, json!({"FROM": call, "TO": "@MAGNET", "CMD": "", "GRID": "", "TEXT": text, "SNR": snr, "DIAL": DIAL, "FREQ": DIAL + off as f64, "OFFSET": off, "UTC": now_ms()})));
             }
             // An MCForm (from four series) to @SITREP, from some others.
-            3 if n % 3 == 1 => {
+            Some(Ev::McForm(form)) => {
                 let st = ["NJ", "CO", "TX", "IL", "GA"][n % 5];
-                let form = ["104", "305", "505", "701"][(n / 3) % 4];
                 let text = format!("{call}: @SITREP F!{form} 1{}0 ST[{st}]GR[{grid}] all quiet here #{}", if n.is_multiple_of(2) { "0" } else { "E" }, datecode(now_ms()));
                 band.lock().unwrap().heard(call, grid, off, &text, snr);
                 msgs.push(line("RX.DIRECTED", &text, json!({"FROM": call, "TO": "@SITREP", "CMD": "", "GRID": "", "TEXT": text, "SNR": snr, "DIAL": DIAL, "FREQ": DIAL + off as f64, "OFFSET": off, "UTC": now_ms()})));
             }
-            _ => {}
+            // A typed message to a group.
+            Some(Ev::Group) => {
+                let text = format!("{call}: @MAGNET NET CHECK-IN TONIGHT 0100Z");
+                band.lock().unwrap().heard(call, grid, off, &text, snr);
+                msgs.push(line("RX.DIRECTED", &text, json!({"FROM": call, "TO": "@MAGNET", "CMD": "", "GRID": "", "TEXT": text, "SNR": snr, "DIAL": DIAL, "FREQ": DIAL + off as f64, "OFFSET": off, "UTC": now_ms()})));
+            }
+            None => {}
         }
         let mut o = out.lock().unwrap();
         for m in msgs {
