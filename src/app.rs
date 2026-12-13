@@ -92,6 +92,8 @@ pub struct Settings {
     /// (x, y = top-left of the frame; width, height = inside size).
     pub window: Option<[f32; 4]>,
     pub window_maximized: bool,
+    /// Screen pixels per window point when it was saved (display scaling).
+    pub window_scale: f32,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -127,6 +129,7 @@ impl Default for Settings {
             group_filter: None,
             window: None,
             window_maximized: false,
+            window_scale: 1.0,
         }
     }
 }
@@ -152,14 +155,18 @@ impl Settings {
 }
 
 /// The window place and size saved when MapAware last closed, for main.rs:
-/// (top-left, inside size, maximized).
+/// (top-left, inside size, maximized). If the screen it was on is no longer
+/// attached, it is moved onto the main screen (see `screens::place`).
 pub fn saved_window() -> Option<(Pos2, Vec2, bool)> {
     let s = Settings::load()?;
     let [x, y, w, h] = s.window?;
     if !(x.is_finite() && y.is_finite() && w >= 200.0 && h >= 150.0) {
         return None;
     }
-    Some((Pos2::new(x, y), Vec2::new(w, h), s.window_maximized))
+    // Screens are listed in pixels; the window is saved in points.
+    let k = if s.window_scale.is_finite() && s.window_scale > 0.1 { s.window_scale } else { 1.0 };
+    let (x, y, w, h) = crate::screens::place(x * k, y * k, w * k, h * k, &crate::screens::list());
+    Some((Pos2::new(x / k, y / k), Vec2::new(w / k, h / k), s.window_maximized))
 }
 
 /// How strongly to draw a QSO line or outline `age_ms` after its last
@@ -587,6 +594,7 @@ impl MapApp {
         }
         if let (Some(outer), Some(inner)) = (v.outer_rect, v.inner_rect) {
             self.s.window = Some([outer.min.x, outer.min.y, inner.width(), inner.height()]);
+            self.s.window_scale = v.native_pixels_per_point.unwrap_or(1.0);
         }
     }
 

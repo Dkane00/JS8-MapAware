@@ -13,6 +13,7 @@ pub mod groups;
 pub mod licence;
 pub mod mcforms;
 pub mod msglog;
+pub mod screens;
 pub mod model;
 pub mod stations;
 pub mod tiles;
