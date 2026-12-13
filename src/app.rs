@@ -88,6 +88,10 @@ pub struct Settings {
     pub group_colors: bool,
     /// Show only the members of this group.
     pub group_filter: Option<String>,
+    /// Where the window was when it closed: [x, y, width, height]
+    /// (x, y = top-left of the frame; width, height = inside size).
+    pub window: Option<[f32; 4]>,
+    pub window_maximized: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -121,6 +125,8 @@ impl Default for Settings {
             groups_seeded: false,
             group_colors: true,
             group_filter: None,
+            window: None,
+            window_maximized: false,
         }
     }
 }
@@ -142,6 +148,29 @@ impl Settings {
         if let Ok(t) = serde_json::to_string_pretty(self) {
             let _ = std::fs::write(p, t);
         }
+    }
+}
+
+/// The window place and size saved when MapAware last closed, for main.rs:
+/// (top-left, inside size, maximized).
+pub fn saved_window() -> Option<(Pos2, Vec2, bool)> {
+    let s = Settings::load()?;
+    let [x, y, w, h] = s.window?;
+    if !(x.is_finite() && y.is_finite() && w >= 200.0 && h >= 150.0) {
+        return None;
+    }
+    Some((Pos2::new(x, y), Vec2::new(w, h), s.window_maximized))
+}
+
+/// How strongly to draw a QSO line or outline `age_ms` after its last
+/// message: full for 15 minutes, dim until 30, then not at all (None).
+pub fn qso_fade(age_ms: i64) -> Option<f32> {
+    if age_ms < QSO_DIM_MS {
+        Some(1.0)
+    } else if age_ms < QSO_GONE_MS {
+        Some(0.4)
+    } else {
+        None
     }
 }
 
@@ -437,6 +466,9 @@ pub struct MapApp {
     confirm: Option<Confirm>,
     /// Chosen age for clearing old remembered grids, in days.
     cache_age_days: i64,
+    /// Frames left in which to maximize the window (it was maximized
+    /// when last closed; window managers ignore the start-up hint).
+    maximize_frames: u8,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -458,6 +490,7 @@ impl MapApp {
         let loaded = Settings::load();
         let fit_pending = loaded.is_none();
         let mut s = loaded.unwrap_or_default();
+        let maximize_frames = if s.window_maximized { 20 } else { 0 };
         if !s.groups_seeded {
             // First run: watch the groups set in JS8Call.
             if let Some((_, names)) = groups::from_js8call() {
@@ -525,6 +558,35 @@ impl MapApp {
             edit_grid: String::new(),
             confirm: None,
             cache_age_days: 365,
+            maximize_frames,
+        }
+    }
+
+    /// Remember where the window is and how big, to open there next time.
+    /// While maximized or minimized only that is noted, so the normal
+    /// place and size are kept for when it is restored.
+    fn note_window(&mut self, ctx: &egui::Context) {
+        let v = ctx.input(|i| i.viewport().clone());
+        if self.maximize_frames > 0 {
+            self.maximize_frames -= 1;
+            if v.maximized == Some(true) {
+                self.maximize_frames = 0;
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return;
+            }
+        }
+        if v.minimized == Some(true) {
+            return;
+        }
+        let maxed = v.maximized == Some(true) || v.fullscreen == Some(true);
+        self.s.window_maximized = maxed;
+        if maxed {
+            return;
+        }
+        if let (Some(outer), Some(inner)) = (v.outer_rect, v.inner_rect) {
+            self.s.window = Some([outer.min.x, outer.min.y, inner.width(), inner.height()]);
         }
     }
 
@@ -1585,9 +1647,10 @@ impl MapApp {
             let at = |call: &str| {
                 self.stations.iter().find(|p| p.st.call == call && p.world.is_some() && self.visible(p)).map(pos_of)
             };
-            for q in self.qsos.iter().filter(|q| now - q.last_ts < QSO_GONE_MS) {
+            for q in &self.qsos {
+                let Some(f) = qso_fade(now - q.last_ts) else { continue };
                 if let (Some(a), Some(b)) = (at(&q.a), at(&q.b)) {
-                    let fade = if now - q.last_ts < QSO_DIM_MS { 0.8 } else { 0.35 };
+                    let fade = 0.8 * f;
                     painter.extend(Shape::dashed_line(&[a, b], Stroke::new(1.4, QSO_TEAL.gamma_multiply(fade)), 7.0, 5.0));
                 }
             }
@@ -1658,14 +1721,15 @@ impl MapApp {
                 }
                 // In a QSO: pink outline, dimmer after 15 min, none after 30.
                 let qso_age = qso_age.get(p.st.call.as_str()).copied();
-                let qso = self.s.qso_badges && qso_age.is_some_and(|a| a < QSO_GONE_MS);
+                let qso_f = qso_age.and_then(qso_fade).filter(|_| self.s.qso_badges);
+                let qso = qso_f.is_some();
                 let whole = Rect::from_min_max(r.min, r.max + Vec2::new(badge_w, 0.0));
                 if !free(&taken, whole) {
                     continue;
                 }
                 painter.rect_filled(r, CornerRadius::same(3), kind_chip_bg(p.st.kind, dark).gamma_multiply(0.92));
                 let border = if qso {
-                    let fresh = qso_age.is_some_and(|a| a < QSO_DIM_MS);
+                    let fresh = qso_f == Some(1.0);
                     Stroke::new(2.0, if fresh { QSO_PINK } else { QSO_PINK.gamma_multiply(0.45) })
                 } else {
                     Stroke::new(1.0, kind_color(p.st.kind, dark))
@@ -2305,6 +2369,7 @@ impl eframe::App for MapApp {
         self.apply_theme(ctx);
         self.rebuild_if_needed();
         self.keys(ctx);
+        self.note_window(ctx);
         ctx.request_repaint_after(REBUILD_EVERY);
     }
 
@@ -2323,5 +2388,21 @@ impl eframe::App for MapApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.client.stop();
         self.s.save();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qso_lines_dim_after_15_and_go_after_30_minutes() {
+        let min = 60_000;
+        assert_eq!(qso_fade(0), Some(1.0));
+        assert_eq!(qso_fade(14 * min + 59_000), Some(1.0));
+        assert_eq!(qso_fade(15 * min), Some(0.4));
+        assert_eq!(qso_fade(29 * min + 59_000), Some(0.4));
+        assert_eq!(qso_fade(30 * min), None);
+        assert_eq!(qso_fade(90 * min), None);
     }
 }

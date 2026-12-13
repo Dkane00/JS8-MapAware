@@ -143,15 +143,17 @@ fn main() {
     };
     let model = Arc::new(Mutex::new(model));
     if !a.console {
-        let options = eframe::NativeOptions {
-            viewport: eframe::egui::ViewportBuilder::default()
-                .with_title("JS8-MapAware")
-                .with_app_id("js8-mapaware")
-                .with_icon(std::sync::Arc::new(window_icon()))
-                .with_inner_size([1280.0, 800.0])
-                .with_min_inner_size([640.0, 400.0]),
-            ..Default::default()
-        };
+        let mut viewport = eframe::egui::ViewportBuilder::default()
+            .with_title("JS8-MapAware")
+            .with_app_id("js8-mapaware")
+            .with_icon(std::sync::Arc::new(window_icon()))
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([640.0, 400.0]);
+        // Open where it was last closed, at the same size.
+        if let Some((pos, size, maxed)) = js8_mapaware::app::saved_window() {
+            viewport = viewport.with_position(pos).with_inner_size(size).with_maximized(maxed);
+        }
+        let options = eframe::NativeOptions { viewport, ..Default::default() };
         let (host, port, dump) = (a.host, a.port, a.dump);
         let r = eframe::run_native(
             "JS8-MapAware",
