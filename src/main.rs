@@ -144,7 +144,7 @@ fn main() {
     let model = Arc::new(Mutex::new(model));
     if !a.console {
         let mut viewport = eframe::egui::ViewportBuilder::default()
-            .with_title("JS8-MapAware")
+            .with_title(concat!("JS8-MapAware ", env!("CARGO_PKG_VERSION")))
             .with_app_id("js8-mapaware")
             .with_icon(std::sync::Arc::new(window_icon()))
             .with_inner_size([1280.0, 800.0])

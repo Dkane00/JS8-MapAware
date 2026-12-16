@@ -256,6 +256,8 @@ itself: run `cargo build` before trying a change.
 - [ ] **Download map tiles inside JS8-MapAware.** For now users must get
   tiles with another program and choose the folder. Add a way to pick an area
   and zoom levels and download them, from a source that allows it.
+- [ ] **Ready-made downloads.** Publish a GitHub release with built programs
+  for Linux and Windows, so users don't have to install Rust and build it.
 
 ## JS8Call API notes (learned on the air)
 

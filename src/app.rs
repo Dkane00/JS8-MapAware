@@ -2198,12 +2198,20 @@ impl MapApp {
         let font = FontId::proportional(12.0);
         let lg = rect.left_bottom() + Vec2::new(10.0, -10.0);
         let h = items.len() as f32 * 16.0;
+        // Lay the text out first, so the panel can fit the longest line.
+        let items: Vec<_> = items
+            .into_iter()
+            .map(|(mark, name)| {
+                let indent = if matches!(mark, Mark::Series) { 31.0 } else { 16.0 };
+                (mark, indent, painter.layout_no_wrap(name, font.clone(), pal.place_text))
+            })
+            .collect();
+        let w = items.iter().map(|(_, indent, text)| indent + text.size().x).fold(0.0, f32::max);
         // A backing panel keeps the legend readable over map tiles.
-        let panel = Rect::from_min_max(Pos2::new(lg.x - 6.0, lg.y - h - 6.0), Pos2::new(lg.x + 222.0, lg.y + 8.0));
+        let panel = Rect::from_min_max(Pos2::new(lg.x - 6.0, lg.y - h - 6.0), Pos2::new(lg.x + w + 8.0, lg.y + 8.0));
         painter.rect_filled(panel, CornerRadius::same(5), pal.ocean.gamma_multiply(0.85));
         let mut y = lg.y - h + 4.0;
-        for (mark, name) in items {
-            let mut tx = lg.x + 16.0;
+        for (mark, indent, text) in items {
             match mark {
                 Mark::Dot(c) => {
                     painter.circle_filled(Pos2::new(lg.x + 6.0, y), 5.0, c);
@@ -2222,7 +2230,6 @@ impl MapApp {
                         let r = Rect::from_min_size(Pos2::new(lg.x - 1.0 + k as f32 * 7.0, y - 5.0), Vec2::new(6.0, 10.0));
                         painter.rect_filled(r, CornerRadius::same(1), mcf_color(id));
                     }
-                    tx = lg.x + 31.0;
                 }
                 Mark::Tab(c) => {
                     let r = Rect::from_min_size(Pos2::new(lg.x - 1.0, y - 6.0), Vec2::new(14.0, 12.0));
@@ -2238,7 +2245,7 @@ impl MapApp {
                     painter.extend(Shape::dashed_line(&[Pos2::new(lg.x - 1.0, y), Pos2::new(lg.x + 13.0, y)], Stroke::new(1.5, c), 4.0, 3.0));
                 }
             }
-            painter.text(Pos2::new(tx, y), Align2::LEFT_CENTER, name, font.clone(), pal.place_text);
+            painter.galley(Pos2::new(lg.x + indent, y - text.size().y / 2.0), text, pal.place_text);
             y += 16.0;
         }
     }
