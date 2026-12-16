@@ -53,6 +53,9 @@ pub enum ThemeChoice {
     Light,
 }
 
+/// Lowest tile brightness the slider offers, percent.
+const TILE_BRIGHTNESS_MIN: u8 = 15;
+
 /// Saved between runs in ~/.config/JS8-MapAware/settings.json.
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
@@ -77,8 +80,8 @@ pub struct Settings {
     pub use_tiles: bool,
     /// The folder the user chose (MBTiles files or a z/x/y folder).
     pub tile_folder: Option<PathBuf>,
-    /// Darken tiles a little in the dark theme.
-    pub dim_tiles: bool,
+    /// Tile brightness in the dark theme, percent (100 = as they are).
+    pub tile_brightness: u8,
     /// Watched JS8Call groups and their colors.
     pub groups: Vec<WatchedGroup>,
     /// The groups were filled from JS8Call once (don't refill after the
@@ -122,7 +125,7 @@ impl Default for Settings {
             theme: ThemeChoice::Auto,
             use_tiles: false,
             tile_folder: None,
-            dim_tiles: true,
+            tile_brightness: 50,
             groups: Vec::new(),
             groups_seeded: false,
             group_colors: true,
@@ -141,7 +144,18 @@ fn settings_path() -> PathBuf {
 impl Settings {
     fn load() -> Option<Settings> {
         let text = std::fs::read_to_string(settings_path()).ok()?;
-        serde_json::from_str(&text).ok()
+        Self::parse(&text)
+    }
+    fn parse(text: &str) -> Option<Settings> {
+        let v: serde_json::Value = serde_json::from_str(text).ok()?;
+        // Older versions had a "Darken tiles" tick box; off = full brightness.
+        let undimmed = v.get("tile_brightness").is_none() && v.get("dim_tiles") == Some(&serde_json::Value::Bool(false));
+        let mut s: Settings = serde_json::from_value(v).ok()?;
+        if undimmed {
+            s.tile_brightness = 100;
+        }
+        s.tile_brightness = s.tile_brightness.clamp(TILE_BRIGHTNESS_MIN, 100);
+        Some(s)
     }
     fn save(&self) {
         let p = settings_path();
@@ -236,6 +250,11 @@ const HB_GOLD: Color32 = Color32::from_rgb(0xff, 0xd7, 0x00);
 const MY_COLOR: Color32 = Color32::from_rgb(0xff, 0x44, 0x22);
 /// The StatRep badge (CommStat's report came in for this station).
 const STATREP_RED: Color32 = Color32::from_rgb(0xe5, 0x39, 0x35);
+
+/// The dark edge under a line `width` wide, drawn over map tiles.
+fn line_edge(width: f32, strength: f32) -> Stroke {
+    Stroke::new(width + 2.4, Color32::from_black_alpha((165.0 * strength) as u8))
+}
 
 /// QSO lines (other stations working each other).
 const QSO_TEAL: Color32 = Color32::from_rgb(0x26, 0xc6, 0xda);
@@ -1088,7 +1107,9 @@ impl MapApp {
         {
             self.pick_folder(ui.ctx().clone());
         }
-        ui.checkbox(&mut self.s.dim_tiles, "Darken tiles in the dark theme");
+        ui.label("Tile brightness in the dark theme");
+        ui.add(egui::Slider::new(&mut self.s.tile_brightness, TILE_BRIGHTNESS_MIN..=100).suffix("%"))
+            .on_hover_text("Lower makes the lines and stations stand out more");
         if let Some(t) = &self.tiles
             && !t.info.credit.is_empty()
         {
@@ -1436,7 +1457,7 @@ impl MapApp {
         }
         let vb = self.view_bbox();
         let (zoom, rect) = (self.s.zoom, self.map_rect);
-        let tint = if dark && self.s.dim_tiles { Color32::from_gray(175) } else { Color32::WHITE };
+        let tint = if dark { Color32::from_gray((self.s.tile_brightness as f32 * 2.55).round() as u8) } else { Color32::WHITE };
         let screen = |me: &MapApp, wx: f64, wy: f64| me.to_screen(wx, wy);
         let Some(layer) = self.tiles.as_mut() else { return covered };
         let (min_z, max_z) = (layer.info.min_z as i32, layer.info.max_z as i32);
@@ -1630,14 +1651,23 @@ impl MapApp {
         });
         let pos_of = |p: &Placed| p.world.map(|(x, y)| self.to_screen(x, y)).unwrap();
 
+        // Over map tiles the lines are more solid and get a dark edge, so they
+        // show on any background. The edges go under all the lines.
+        let on_tiles = !tile_rects.is_empty();
+        let mut edges: Vec<Shape> = Vec::new();
+        let mut lines: Vec<Shape> = Vec::new();
         if self.s.lines
             && let Some(me) = me
         {
+            let col = kind_color(Kind::Mutual, dark).gamma_multiply(if on_tiles { 0.9 } else { 0.45 });
             for i in &order {
                 let p = &self.stations[*i];
                 if p.st.kind == Kind::Mutual {
-                    let col = kind_color(Kind::Mutual, dark).gamma_multiply(0.45);
-                    painter.line_segment([me, pos_of(p)], Stroke::new(1.2, col));
+                    let ends = [me, pos_of(p)];
+                    if on_tiles {
+                        edges.push(Shape::line_segment(ends, line_edge(1.2, 1.0)));
+                    }
+                    lines.push(Shape::line_segment(ends, Stroke::new(1.2, col)));
                 }
             }
         }
@@ -1658,11 +1688,17 @@ impl MapApp {
             for q in &self.qsos {
                 let Some(f) = qso_fade(now - q.last_ts) else { continue };
                 if let (Some(a), Some(b)) = (at(&q.a), at(&q.b)) {
-                    let fade = 0.8 * f;
-                    painter.extend(Shape::dashed_line(&[a, b], Stroke::new(1.4, QSO_TEAL.gamma_multiply(fade)), 7.0, 5.0));
+                    // Older QSOs are dimmer, but must still show over tiles.
+                    let fade = if !on_tiles { 0.8 * f } else if f < 1.0 { 0.6 } else { 0.9 };
+                    if on_tiles {
+                        edges.extend(Shape::dashed_line(&[a, b], line_edge(1.4, fade), 7.0, 5.0));
+                    }
+                    lines.extend(Shape::dashed_line(&[a, b], Stroke::new(1.4, QSO_TEAL.gamma_multiply(fade)), 7.0, 5.0));
                 }
             }
         }
+        painter.extend(edges);
+        painter.extend(lines);
 
         let find = self.find.trim().to_ascii_uppercase();
         let radius = (3.5 + (zoom - 3.0).max(0.0) * 0.5).min(8.0);
@@ -1766,7 +1802,14 @@ impl MapApp {
         if let Some(m) = me {
             star(&painter, m, 9.0, MY_COLOR);
             if self.s.labels {
-                painter.text(m + Vec2::new(10.0, -10.0), Align2::LEFT_BOTTOM, &self.my_call, FontId::proportional(13.0), MY_COLOR);
+                let (at, font) = (m + Vec2::new(10.0, -10.0), FontId::proportional(13.0));
+                if on_tiles {
+                    // A thin black outline, so it reads over any tiles.
+                    for (x, y) in [(-1.0, -1.0), (0.0, -1.0), (1.0, -1.0), (-1.0, 0.0), (1.0, 0.0), (-1.0, 1.0), (0.0, 1.0), (1.0, 1.0)] {
+                        painter.text(at + Vec2::new(x, y), Align2::LEFT_BOTTOM, &self.my_call, font.clone(), Color32::BLACK);
+                    }
+                }
+                painter.text(at, Align2::LEFT_BOTTOM, &self.my_call, font, MY_COLOR);
             }
         }
 
@@ -2412,5 +2455,15 @@ mod tests {
         assert_eq!(qso_fade(29 * min + 59_000), Some(0.4));
         assert_eq!(qso_fade(30 * min), None);
         assert_eq!(qso_fade(90 * min), None);
+    }
+
+    #[test]
+    fn old_darken_tiles_setting_becomes_brightness() {
+        let b = |t: &str| Settings::parse(t).unwrap().tile_brightness;
+        assert_eq!(b("{}"), 50);
+        assert_eq!(b(r#"{"dim_tiles": true}"#), 50);
+        assert_eq!(b(r#"{"dim_tiles": false}"#), 100);
+        assert_eq!(b(r#"{"dim_tiles": false, "tile_brightness": 55}"#), 55);
+        assert_eq!(b(r#"{"tile_brightness": 0}"#), TILE_BRIGHTNESS_MIN);
     }
 }

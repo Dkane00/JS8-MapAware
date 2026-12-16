@@ -93,7 +93,7 @@ is connected.
 
 ## User manual
 
-[docs/JS8-MapAware-User-Manual.pdf](docs/JS8-MapAware-User-Manual.pdf) (20 pages,
+[docs/JS8-MapAware-User-Manual.pdf](docs/JS8-MapAware-User-Manual.pdf) (21 pages,
 with screenshots).
 
 ## Using the map
@@ -118,8 +118,8 @@ The **Settings** menu opens a small window for each group:
 
 - **User Info…** — your callsign and grid. By default they come from
   JS8Call; untick *Use the callsign and grid from JS8Call* to type your own.
-- **Map & Colors…** — built-in map or map tiles, the tile folder, darker
-  tiles in the dark theme, and Auto / Dark / Light colors.
+- **Map & Colors…** — built-in map or map tiles, the tile folder, tile
+  brightness in the dark theme, and Auto / Dark / Light colors.
 - **Callsign Lookup…** — download, update or delete the FCC / ISED data.
 - **Groups…** — the JS8Call groups watched, their colors (see below).
 - **Grid Database…** — how much is stored, clear the heard stations or the
@@ -250,6 +250,12 @@ itself: run `cargo build` before trying a change.
   Missing zoom levels are filled by scaling up the nearest lower-zoom tile.
   The folder is remembered; switch back to the built-in map any time.
 - Phase 4 (started): StatRep diamonds, MCForms (badge + decoded form window), QSO lines between other stations, message log, group colors and group filter. Phase 4 done.
+
+### To do
+
+- [ ] **Download map tiles inside JS8-MapAware.** For now users must get
+  tiles with another program and choose the folder. Add a way to pick an area
+  and zoom levels and download them, from a source that allows it.
 
 ## JS8Call API notes (learned on the air)
 
