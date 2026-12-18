@@ -31,6 +31,9 @@ pub enum Kind {
 pub enum Loc {
     /// JS8Call's own GRID field, in the last 7 days.
     Js8Call,
+    /// A CommStat StatRep grid (scope 1–3) newer than its JS8Call grid,
+    /// in the last 7 days.
+    StatRep,
     /// A grid the station sent in a message, in the last 7 days.
     Text,
     /// The callsign cache: a grid heard from this station before.
@@ -46,7 +49,7 @@ pub enum Loc {
 impl Loc {
     /// True when the station sent this grid itself (not a licence address).
     pub fn from_station(self) -> bool {
-        matches!(self, Loc::Js8Call | Loc::Text | Loc::Cache)
+        matches!(self, Loc::Js8Call | Loc::StatRep | Loc::Text | Loc::Cache)
     }
 }
 
@@ -75,6 +78,9 @@ pub struct StationView {
     pub decodes: usize,
     /// A CommStat StatRep came in for this station (last 7 days).
     pub statrep: Option<StatRep>,
+    /// Every place the station has been heard from (JS8Call and StatRep
+    /// grids, kept forever), newest first.
+    pub places: Vec<crate::model::PlaceRec>,
     /// MCForms this station sent (last 7 days), newest first.
     pub mcforms: Vec<McHeard>,
     /// Other stations this one worked inside the time window (not us).
@@ -139,45 +145,126 @@ pub struct McHeard {
     pub text: String,
 }
 
-/// That a station sent a StatRep — not its contents (that's CommStat's job).
+/// That a station sent a StatRep, and the grid it gave — not the rest of
+/// the report (that's CommStat's job).
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatRep {
     /// When the latest one came in.
     pub ts: i64,
+    /// The grid in the latest one (empty if it had none).
+    pub grid: String,
+    /// Its scope code (1 My QTH … 5 Other Location), if it had one.
+    pub scope: Option<u8>,
+    /// The station's own grid from JS8Call (its heartbeats, CQs and GRID
+    /// messages), to check the StatRep grid against. Empty if never heard.
+    pub js8_grid: String,
+    /// The station's licence address (filled in by the map window when the
+    /// licence file is there): position and town.
+    pub licence: Option<((f64, f64), String)>,
     /// How many in the last 7 days.
     pub count: usize,
     /// Forwarded by this station (for the latest), if it wasn't heard direct.
     pub via: Option<String>,
 }
 
+/// How a StatRep grid compares with what else we know about the station.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SrCheck {
+    /// Scope 4 (Region) or 5 (Other Location): not where the operator is,
+    /// so not used to place them.
+    NotUsed(u8),
+    /// It is the grid in their JS8Call (CommStat filled it in from there).
+    Js8Call,
+    /// Near their licence address.
+    Licence,
+    /// A place they have been heard from before (grid of that place).
+    KnownPlace(String),
+    /// A place never seen for this station: the JS8Call grid (may be
+    /// empty) and the licence town (may be empty).
+    NewPlace { js8: String, town: String },
+    /// Nothing to check it against (or the StatRep had no grid).
+    Unchecked,
+}
+
+/// A licence address counts as "near" a StatRep grid when it is inside the
+/// grid's 4-character square or within this many km of the grid's centre
+/// (licence positions are ZIP / postal-code centres, not houses).
+pub const LICENCE_NEAR_KM: f64 = 40.0;
+
+impl StatRep {
+    /// Check the StatRep grid against the JS8Call grid, the licence address
+    /// and the station's other places (`places`, newest first).
+    pub fn check(&self, places: &[crate::model::PlaceRec]) -> SrCheck {
+        if let Some(sc) = self.scope.filter(|s| *s >= 4) {
+            return SrCheck::NotUsed(sc);
+        }
+        if self.grid.is_empty() {
+            return SrCheck::Unchecked;
+        }
+        let same = |a: &str, b: &str| !a.is_empty() && !b.is_empty() && (a.starts_with(b) || b.starts_with(a));
+        if same(&self.js8_grid, &self.grid) {
+            return SrCheck::Js8Call;
+        }
+        let lic_near = self.licence.as_ref().is_some_and(|(pos, _)| {
+            grid::latlon_to_grid(pos.0, pos.1).starts_with(&self.grid[..4])
+                || grid::grid_to_latlon(&self.grid).is_some_and(|c| crate::geo::distance_bearing(c, *pos).0 <= LICENCE_NEAR_KM)
+        });
+        if lic_near {
+            return SrCheck::Licence;
+        }
+        // Known before this StatRep came in (this StatRep adds its own place).
+        if let Some(p) = places.iter().find(|p| same(&p.grid, &self.grid) && (p.js8 || p.first < self.ts - 120_000)) {
+            return SrCheck::KnownPlace(p.grid.clone());
+        }
+        if self.js8_grid.is_empty() && self.licence.is_none() {
+            return SrCheck::Unchecked;
+        }
+        SrCheck::NewPlace { js8: self.js8_grid.clone(), town: self.licence.as_ref().map(|l| l.1.clone()).unwrap_or_default() }
+    }
+}
+
 /// Callsign -> StatRep, from messages and band text. The same StatRep seen
 /// in both (or repeated within 2 minutes) counts once.
 fn statreps(m: &Model) -> HashMap<String, StatRep> {
-    let mut hits: Vec<(String, i64, Option<String>)> = Vec::new();
+    // (callsign, time, forwarded by, grid, scope)
+    type Hit = (String, i64, Option<String>, String, Option<u8>);
+    let mut hits: Vec<Hit> = Vec::new();
     let texts = m.directed.iter().map(|d| (&d.from, &d.text, d.ts)).chain(m.band_text.iter().map(|b| (&b.call, &b.text, b.ts)));
     for (from, text, ts) in texts {
+        let g = crate::model::statrep_grid(text).unwrap_or_default();
+        let sc = crate::model::statrep_scope(text);
         match crate::model::statrep_in(text) {
-            Some(crate::model::StatRepIn::Own) => hits.push((from.clone(), ts, None)),
-            Some(crate::model::StatRepIn::Forwarded(orig)) => hits.push((orig, ts, Some(from.clone()))),
+            Some(crate::model::StatRepIn::Own) => hits.push((from.clone(), ts, None, g, sc)),
+            // Heard from the original station itself (internet copy): not forwarded by anyone we heard.
+            Some(crate::model::StatRepIn::Forwarded(orig)) if &orig == from => hits.push((orig, ts, None, g, sc)),
+            Some(crate::model::StatRepIn::Forwarded(orig)) => hits.push((orig, ts, Some(from.clone()), g, sc)),
             None => {}
         }
     }
     hits.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
     let mut out: HashMap<String, StatRep> = HashMap::new();
-    for (call, ts, via) in hits {
+    for (call, ts, via, g, sc) in hits {
         match out.get_mut(&call) {
             Some(e) if ts - e.ts < 120_000 => {
                 if via.is_none() {
                     e.via = None; // heard direct as well
+                }
+                if e.grid.is_empty() {
+                    e.grid = g;
+                    e.scope = sc;
                 }
             }
             Some(e) => {
                 e.ts = ts;
                 e.count += 1;
                 e.via = via;
+                if !g.is_empty() {
+                    e.grid = g;
+                }
+                e.scope = sc;
             }
             None => {
-                out.insert(call, StatRep { ts, count: 1, via });
+                out.insert(call, StatRep { ts, grid: g, scope: sc, js8_grid: String::new(), licence: None, count: 1, via });
             }
         }
     }
@@ -234,6 +321,7 @@ pub fn build(m: &Model, window_ms: i64, now: i64) -> Vec<StationView> {
     //    the callsign cache and licence data are filled in further down. ──
     let mut field: HashMap<String, (i64, String)> = HashMap::new();
     let mut texts: HashMap<String, (i64, String)> = HashMap::new();
+    let mut srgrids: HashMap<String, (i64, String)> = HashMap::new();
     let put = |map: &mut HashMap<String, (i64, String)>, call: &str, g: &str, ts: i64| {
         for c in [call, base_call(call)] {
             match map.get(c) {
@@ -249,13 +337,17 @@ pub fn build(m: &Model, window_ms: i64, now: i64) -> Vec<StationView> {
         put(&mut field, &s.call, &s.grid, s.ts);
     }
     for d in m.directed.iter().filter(|d| d.from != me) {
-        if let Some(g) = crate::model::text_grid(&d.text) {
-            put(&mut texts, &d.from, &g, d.ts);
+        if let Some((c, g, how)) = crate::model::grid_claim(&d.from, &d.text)
+            && c != me
+        {
+            put(if how == crate::model::GridHow::StatRep { &mut srgrids } else { &mut texts }, &c, &g, d.ts);
         }
     }
     for b in m.band_text.iter().filter(|b| crate::model::band_text_has_grid(&b.text)) {
-        if let Some(g) = crate::model::text_grid(&b.text) {
-            put(&mut texts, &b.call, &g, b.ts);
+        if let Some((c, g, how)) = crate::model::grid_claim(&b.call, &b.text)
+            && c != me
+        {
+            put(if how == crate::model::GridHow::StatRep { &mut srgrids } else { &mut texts }, &c, &g, b.ts);
         }
     }
 
@@ -275,6 +367,7 @@ pub fn build(m: &Model, window_ms: i64, now: i64) -> Vec<StationView> {
             snr_tx: None,
             via_hb: false,
             statrep: None,
+            places: Vec::new(),
             mcforms: Vec::new(),
             qso_with: Vec::new(),
             dial,
@@ -373,8 +466,20 @@ pub fn build(m: &Model, window_ms: i64, now: i64) -> Vec<StationView> {
         .map(|mut v| {
             let b = base_call(&v.call).to_string();
             let pick = |map: &HashMap<String, (i64, String)>| map.get(&v.call).or_else(|| map.get(&b)).cloned();
-            if let Some((ts, g)) = pick(&field) {
-                (v.grid, v.loc, v.loc_ts) = (g, Loc::Js8Call, ts);
+            // JS8Call grid and StatRep grid: the newer wins; in the same
+            // place, the longer (6-character) grid is kept.
+            let best = match (pick(&field), pick(&srgrids)) {
+                (Some(f), Some(r)) => {
+                    let same_place = f.1.starts_with(&r.1) || r.1.starts_with(&f.1);
+                    let r_first = if same_place { r.1.len() > f.1.len() } else { r.0 > f.0 };
+                    Some(if r_first { (r, Loc::StatRep) } else { (f, Loc::Js8Call) })
+                }
+                (Some(f), None) => Some((f, Loc::Js8Call)),
+                (None, Some(r)) => Some((r, Loc::StatRep)),
+                (None, None) => None,
+            };
+            if let Some(((ts, g), loc)) = best {
+                (v.grid, v.loc, v.loc_ts) = (g, loc, ts);
             } else if let Some((ts, g)) = pick(&texts) {
                 (v.grid, v.loc, v.loc_ts) = (g, Loc::Text, ts);
             } else if let Some(c) = m.cache.get(&v.call).or_else(|| m.cache.get(&b)) {
@@ -383,6 +488,19 @@ pub fn build(m: &Model, window_ms: i64, now: i64) -> Vec<StationView> {
             v.latlon = grid::grid_to_latlon(&v.grid);
             v.via_hb = via_hb.contains(v.call.as_str());
             v.statrep = statreps.get(v.call.as_str()).or_else(|| statreps.get(base_call(&v.call))).cloned();
+            v.places = m.places.get(&v.call).or_else(|| m.places.get(&b)).cloned().unwrap_or_default();
+            if let Some(sr) = &mut v.statrep {
+                // The station's JS8Call grid: heard in the stored days, or
+                // remembered in the cache from JS8Call (never from text).
+                sr.js8_grid = pick(&field).map(|x| x.1).unwrap_or_else(|| {
+                    m.cache
+                        .get(&v.call)
+                        .or_else(|| m.cache.get(&b))
+                        .filter(|c| c.how == crate::model::GridHow::Js8Call)
+                        .map(|c| c.grid.clone())
+                        .unwrap_or_default()
+                });
+            }
             v.mcforms = forms.get(v.call.as_str()).cloned().unwrap_or_default();
             v.qso_with = partners.get(v.call.as_str()).cloned().unwrap_or_default();
             if hears_me.contains(&v.call) || hears_me.contains(&b) {
@@ -432,6 +550,105 @@ mod tests {
         assert_eq!((kw.b.as_str(), kw.messages), ("W1AW", 2));
         let v = build(&m, H, now);
         assert_eq!(v.iter().find(|s| s.call == "K1ABC").unwrap().qso_with, vec!["W1AW".to_string()]);
+    }
+
+    #[test]
+    fn forwarded_statrep_grid_goes_to_original_station() {
+        let mut m = model();
+        let now = 10 * H;
+        // K4RELY's own heartbeat puts it at EM73; it forwards N4FWDX's StatRep from FN31.
+        m.apply(Event::Spot(Heard { call: "K4RELY".into(), grid: "EM73".into(), snr: -9.0, ..Heard::default() }), now - 40_000);
+        let fwd = "K4RELY: @MAGNET ,FN31PR,3,T32,111111111111,OK,N4FWDX,{F%}";
+        m.apply(Event::Directed(Directed { from: "K4RELY".into(), to: "@MAGNET".into(), text: fwd.into(), ..Directed::default() }), now - 20_000);
+        m.apply(Event::Spot(Heard { call: "N4FWDX".into(), snr: -12.0, ..Heard::default() }), now - 10_000);
+        // Relay without a JS8Call grid must not take the forwarded grid either.
+        let fwd2 = "K5NOGR: @MAGNET ,DM79,3,T33,111111111111,OK,N5ORIG,{F%}";
+        m.apply(Event::Directed(Directed { from: "K5NOGR".into(), to: "@MAGNET".into(), text: fwd2.into(), ..Directed::default() }), now - 15_000);
+        let v = build(&m, H, now);
+        let st = |c: &str| v.iter().find(|s| s.call == c).unwrap().clone();
+        assert_eq!((st("K4RELY").grid, st("K4RELY").loc), ("EM73".into(), Loc::Js8Call));
+        assert_eq!((st("N4FWDX").grid, st("N4FWDX").loc), ("FN31PR".into(), Loc::StatRep));
+        assert_eq!(st("K5NOGR").loc, Loc::None);
+        assert!(!m.cache.contains_key("K5NOGR"));
+        assert_eq!(m.cache.get("N5ORIG").map(|c| c.grid.as_str()), Some("DM79"));
+        assert_eq!(st("N4FWDX").statrep.unwrap().grid, "FN31PR");
+    }
+
+    fn sr(m: &mut Model, call: &str, text: &str, ts: i64) {
+        m.apply(Event::Directed(Directed { from: call.into(), to: "@AMRRON".into(), text: text.into(), ..Directed::default() }), ts);
+    }
+
+    #[test]
+    fn statrep_grid_newest_wins_and_checks() {
+        let mut m = model();
+        let now = 10 * H;
+        let at = |v: &[StationView], c: &str| v.iter().find(|s| s.call == c).unwrap().clone();
+        // Same as the JS8Call grid (4 characters inside the StatRep's 6).
+        m.apply(Event::Spot(Heard { call: "K1SAME".into(), grid: "EM79".into(), ..Heard::default() }), now - 50 * 60_000);
+        sr(&mut m, "K1SAME", "K1SAME: @AMRRON ,EM79VS,1,T1,+,OK,{&%}", now - 40 * 60_000);
+        // A new place, newer than the JS8Call grid: it moves the station.
+        m.apply(Event::Spot(Heard { call: "K2DIFF".into(), grid: "EM79".into(), ..Heard::default() }), now - 50 * 60_000);
+        sr(&mut m, "K2DIFF", "K2DIFF: @AMRRON ,FN31PR,1,T2,+,OK,{&%}", now - 40 * 60_000);
+        // No JS8Call grid at all.
+        sr(&mut m, "K3NONE", "K3NONE: @AMRRON ,EM79VS,2,T3,+,OK,{&%}", now - 40 * 60_000);
+        // Region and Other Location: not used.
+        sr(&mut m, "K4REGN", "K4REGN: @AMRRON ,EM79,4,T4,+,OK,{&%}", now - 40 * 60_000);
+        sr(&mut m, "K5OTHR", "K5OTHR: @AMRRON ,EM79,5,T5,+,OK,{&%}", now - 40 * 60_000);
+        let v = build(&m, H, now);
+        let k1 = at(&v, "K1SAME");
+        assert_eq!((k1.grid.as_str(), k1.loc), ("EM79VS", Loc::StatRep));
+        assert_eq!(k1.statrep.unwrap().check(&k1.places), SrCheck::Js8Call);
+        let k2 = at(&v, "K2DIFF");
+        assert_eq!((k2.grid.as_str(), k2.loc), ("FN31PR", Loc::StatRep));
+        assert_eq!(k2.statrep.clone().unwrap().check(&k2.places), SrCheck::NewPlace { js8: "EM79".into(), town: String::new() });
+        assert_eq!(k2.places.iter().map(|p| p.grid.as_str()).collect::<Vec<_>>(), vec!["FN31PR", "EM79"]);
+        let k3 = at(&v, "K3NONE");
+        assert_eq!((k3.grid.as_str(), k3.loc), ("EM79VS", Loc::StatRep));
+        assert_eq!(k3.statrep.clone().unwrap().check(&k3.places), SrCheck::Unchecked);
+        for (c, sc) in [("K4REGN", 4), ("K5OTHR", 5)] {
+            let s = at(&v, c);
+            assert_eq!(s.loc, Loc::None, "{c}");
+            assert!(s.places.is_empty());
+            assert_eq!(s.statrep.unwrap().check(&[]), SrCheck::NotUsed(sc));
+        }
+
+        // A heartbeat from the old place moves K2DIFF back; a later StatRep
+        // from FN31PR is then a known place.
+        m.apply(Event::Spot(Heard { call: "K2DIFF".into(), grid: "EM79".into(), ..Heard::default() }), now - 30 * 60_000);
+        let k2 = at(&build(&m, H, now), "K2DIFF");
+        assert_eq!((k2.grid.as_str(), k2.loc), ("EM79", Loc::Js8Call));
+        sr(&mut m, "K2DIFF", "K2DIFF: @AMRRON ,FN31PR,3,T6,+,OK,{&%}", now - 10 * 60_000);
+        let k2 = at(&build(&m, H, now), "K2DIFF");
+        assert_eq!((k2.grid.as_str(), k2.loc), ("FN31PR", Loc::StatRep));
+        assert_eq!(k2.statrep.unwrap().check(&k2.places), SrCheck::KnownPlace("FN31PR".into()));
+        assert_eq!(m.cache.get("K2DIFF").map(|c| (c.grid.as_str(), c.how)), Some(("FN31PR", crate::model::GridHow::StatRep)));
+
+        // Licence address (Dayton, OH is in EM79).
+        let dayton = Some(((39.76, -84.19), "Dayton, OH".to_string()));
+        let mut k3s = k3.statrep.unwrap();
+        k3s.licence = dayton;
+        assert_eq!(k3s.check(&k3.places), SrCheck::Licence);
+        k3s.grid = "FN31PR".into();
+        assert_eq!(k3s.check(&k3.places), SrCheck::NewPlace { js8: String::new(), town: "Dayton, OH".into() });
+    }
+
+    #[test]
+    fn two_home_station_like_kd9dss() {
+        let mut m = model();
+        let now = 100 * H;
+        // JS8Call grid from the licence town (IL), then StatReps from IN.
+        m.apply(Event::Spot(Heard { call: "KD9XXX".into(), grid: "EN50".into(), ..Heard::default() }), now - 40 * H);
+        sr(&mut m, "KD9XXX", "KD9XXX: @AMRRON ,EM68,1,Q39,+,IN OVERCAST,{&%} ♢", now - 5 * H);
+        sr(&mut m, "KD9XXX", "KD9XXX: @AMRRON ,EM68,3,V57,2111111111157,IN,{&%} ♢", now - H);
+        let v = build(&m, 2 * H, now);
+        let k = v.iter().find(|s| s.call == "KD9XXX").unwrap();
+        assert_eq!((k.grid.as_str(), k.loc), ("EM68", Loc::StatRep));
+        let mut srp = k.statrep.clone().unwrap();
+        // The second StatRep from EM68 finds the first one's place.
+        assert_eq!(srp.check(&k.places), SrCheck::KnownPlace("EM68".into()));
+        srp.licence = Some(((40.12, -88.05), "Saint Joseph, IL".into()));
+        assert_eq!(srp.check(&k.places), SrCheck::KnownPlace("EM68".into()));
+        assert_eq!(k.places.len(), 2);
     }
 
     #[test]

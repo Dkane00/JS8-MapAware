@@ -95,7 +95,7 @@ fn print(m: &Model, window_ms: i64, lic: &mut Option<Licences>) {
             s.call,
             if s.kind == Kind::Mutual { "MUTUAL" } else { "heard" },
             if s.grid.is_empty() { "-" } else { &s.grid },
-            match s.loc { Loc::Js8Call => "js8", Loc::Text => "text", Loc::Cache => "cache", Loc::Fcc => "FCC", Loc::Ised => "ISED", Loc::None => "-" },
+            match s.loc { Loc::Js8Call => "js8", Loc::StatRep => "statrep", Loc::Text => "text", Loc::Cache => "cache", Loc::Fcc => "FCC", Loc::Ised => "ISED", Loc::None => "-" },
             s.snr_rx,
             s.snr_tx.map(|v| format!("{v:+}")).unwrap_or_else(|| "-".into()),
             s.offset,

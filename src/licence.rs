@@ -125,6 +125,13 @@ impl Licences {
     /// Place each station that has no grid from its licence address.
     pub fn fill(&mut self, list: &mut [crate::stations::StationView]) {
         use crate::stations::Loc;
+        for st in list.iter_mut() {
+            if let Some(sr) = &mut st.statrep
+                && let Some(l) = self.lookup(&st.call)
+            {
+                sr.licence = Some(((l.lat, l.lon), l.place.clone()));
+            }
+        }
         for st in list.iter_mut().filter(|s| s.latlon.is_none()) {
             if let Some(l) = self.lookup(&st.call) {
                 st.latlon = Some((l.lat, l.lon));

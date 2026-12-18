@@ -69,9 +69,13 @@ pub struct DirectedRec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GridHow {
     /// JS8Call's own GRID field (it decodes the grid from heartbeats, CQs
-    /// and GRID messages). Always wins.
+    /// and GRID messages).
     Js8Call,
-    /// A grid found in the text of a message.
+    /// The grid of a CommStat StatRep with scope 1–3 (My QTH, Community,
+    /// County): the operator saying where they are. Ranks with JS8Call's
+    /// grid — the newer of the two wins.
+    StatRep,
+    /// A grid found in the text of a message. Never beats the two above.
     Text,
 }
 
@@ -79,13 +83,39 @@ impl GridHow {
     fn code(self) -> &'static str {
         match self {
             GridHow::Js8Call => "js8call",
+            GridHow::StatRep => "statrep",
             GridHow::Text => "text",
         }
     }
     fn from_code(c: &str) -> GridHow {
-        if c == "text" { GridHow::Text } else { GridHow::Js8Call }
+        match c {
+            "text" => GridHow::Text,
+            "statrep" => GridHow::StatRep,
+            _ => GridHow::Js8Call,
+        }
+    }
+    /// The station saying where it is: JS8Call's grid or a StatRep grid.
+    pub fn strong(self) -> bool {
+        matches!(self, GridHow::Js8Call | GridHow::StatRep)
     }
 }
+
+/// A place a station has been heard from (its JS8Call grid or a StatRep
+/// grid). Kept forever, like the cache, so people with two homes (or a
+/// portable spot) show their other places.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaceRec {
+    pub grid: String,
+    /// Heard there in JS8Call's grid field / in a StatRep.
+    pub js8: bool,
+    pub statrep: bool,
+    /// First and last time heard there.
+    pub first: i64,
+    pub last: i64,
+}
+
+/// At most this many places are kept per station (the oldest go first).
+pub const MAX_PLACES: usize = 8;
 
 /// One entry of the callsign → grid cache. The cache never expires: an entry
 /// only changes when the station is heard with a different grid.
@@ -149,6 +179,8 @@ pub struct Model {
     seen: HashSet<(String, Source, i64)>,
     /// Callsign → last grid heard from JS8Call. Kept forever (not purged).
     pub cache: HashMap<String, CacheRec>,
+    /// Callsign → every place it has been heard from, newest first.
+    pub places: HashMap<String, Vec<PlaceRec>>,
     db: Option<Connection>,
 }
 
@@ -178,6 +210,10 @@ pub fn snr_in_text(text: &str) -> Option<i32> {
 pub fn text_grid(text: &str) -> Option<String> {
     let up = text.to_ascii_uppercase();
     if up.contains("HEARING") || up.ends_with("[TX]") {
+        return None;
+    }
+    // CommStat StatReps are handled by grid_claim (scope, forwarding).
+    if statrep_in(text).is_some() {
         return None;
     }
     // An MCForm: only its grid field counts (answer codes can look like grids).
@@ -224,12 +260,38 @@ pub enum StatRepIn {
 pub fn statrep_in(text: &str) -> Option<StatRepIn> {
     let t = text.replace("{&%3}", "{&%}").replace("{F%3}", "{F%}");
     if let Some(i) = t.find("{F%}") {
+        let is_call = |c: &str| {
+            (3..=12).contains(&c.len())
+                && c.chars().all(|c| c.is_ascii_alphanumeric() || c == '/')
+                && c.chars().any(|c| c.is_ascii_digit())
+                && c.chars().any(|c| c.is_ascii_alphabetic())
+        };
+        // Callsigns written "CALL:" at the start, before the group/StatRep.
+        let head = t.split(',').next().unwrap_or("");
+        let prefix: Vec<String> = head
+            .split_whitespace()
+            .map_while(|w| w.strip_suffix(':'))
+            .map(|w| w.to_ascii_uppercase())
+            .filter(|w| is_call(w))
+            .collect();
+        // Newer CommStat: "N0ORIG: @GROUP ,…" sent by the relay, heard as
+        // "K4RELY: N0ORIG: @GROUP ,…".
+        if prefix.len() >= 2 && prefix[1] != prefix[0] {
+            return Some(StatRepIn::Forwarded(prefix[1].clone()));
+        }
+        // Older CommStat: the original callsign is the field before {F%}.
         let orig = t[..i].trim_end().trim_end_matches(',').rsplit(',').next().unwrap_or("").trim().to_ascii_uppercase();
-        let looks_like_call = (3..=12).contains(&orig.len())
-            && orig.chars().all(|c| c.is_ascii_alphanumeric() || c == '/')
-            && orig.chars().any(|c| c.is_ascii_digit())
-            && orig.chars().any(|c| c.is_ascii_alphabetic());
-        return Some(if looks_like_call { StatRepIn::Forwarded(orig) } else { StatRepIn::Own });
+        if is_call(&orig) {
+            return Some(StatRepIn::Forwarded(orig));
+        }
+        // Newer CommStat without the relay's prefix (e.g. through the
+        // internet server): the leading callsign is the original station.
+        if t.to_ascii_uppercase().contains("FORWARDED BY")
+            && let Some(c) = prefix.first()
+        {
+            return Some(StatRepIn::Forwarded(c.clone()));
+        }
+        return Some(StatRepIn::Own);
     }
     if t.contains("{&%}") || t.contains("F!304") || t.contains("F!301") {
         return Some(StatRepIn::Own);
@@ -237,11 +299,72 @@ pub fn statrep_in(text: &str) -> Option<StatRepIn> {
     None
 }
 
+/// The grid field of a CommStat StatRep ("@MAGNET ,EM83CV,3,…,{&%}" ->
+/// "EM83CV"; the F!304 / F!301 forms use their GR[…] field). CommStat fills
+/// it from the sender's JS8Call grid, but the operator can type over it.
+pub fn statrep_grid(text: &str) -> Option<String> {
+    statrep_in(text)?;
+    let g = grid::clean_grid(&statrep_field(text, 0)?);
+    if !g.is_empty() {
+        return Some(g);
+    }
+    if let Some(f) = crate::mcforms::parse_message(text) {
+        let g = f.fields.iter().find(|(c, _)| c == "GR").map(|(_, v)| grid::clean_grid(v)).unwrap_or_default();
+        return (!g.is_empty()).then_some(g);
+    }
+    None
+}
+
+/// Field `n` of a comma-separated StatRep (0 = grid, 1 = scope …), or None
+/// for the form StatReps.
+fn statrep_field(text: &str, n: usize) -> Option<String> {
+    if crate::mcforms::parse_message(text).is_some() {
+        return None;
+    }
+    text.split(',').nth(n + 1).map(|f| f.trim().to_string())
+}
+
+/// A StatRep's scope code: 1 My QTH, 2 Community, 3 County, 4 Region,
+/// 5 Other Location (retired in CommStat, still sent by older copies).
+/// None when it has none (the form StatReps) or it isn't a digit.
+pub fn statrep_scope(text: &str) -> Option<u8> {
+    statrep_in(text)?;
+    statrep_field(text, 1)?.parse().ok().filter(|n| (1..=9).contains(n))
+}
+
+/// Does this StatRep's grid say where the operator is? Scopes 1–3 (and
+/// StatReps without a scope) do; Region (4) is too wide and Other
+/// Location (5) is somewhere else.
+pub fn statrep_locates(text: &str) -> bool {
+    statrep_scope(text).is_none_or(|s| s <= 3)
+}
+
+/// Who a grid in this message belongs to, and the grid: the sender for
+/// ordinary messages and their own StatReps, the original station for a
+/// forwarded StatRep (the relay is somewhere else).
+/// A StatRep grid counts only when its scope says it is where the operator
+/// is (see `statrep_locates`).
+pub fn grid_claim(from: &str, text: &str) -> Option<(String, String, GridHow)> {
+    match statrep_in(text) {
+        Some(sr) => {
+            if !statrep_locates(text) {
+                return None;
+            }
+            let call = match sr {
+                StatRepIn::Forwarded(orig) => orig,
+                StatRepIn::Own => from.to_string(),
+            };
+            statrep_grid(text).map(|g| (call, g, GridHow::StatRep))
+        }
+        None => text_grid(text).map(|g| (from.to_string(), g, GridHow::Text)),
+    }
+}
+
 /// Band activity lines that carry the sender's own grid: heartbeats, CQs,
 /// GRID messages and MCForms with a grid field.
 pub fn band_text_has_grid(text: &str) -> bool {
     let up = text.to_ascii_uppercase();
-    up.contains("HEARTBEAT") || up.contains(" CQ") || up.contains(" GRID ") || up.contains("GR[")
+    up.contains("HEARTBEAT") || up.contains(" CQ") || up.contains(" GRID ") || up.contains("GR[") || statrep_in(text).is_some()
 }
 
 fn int_text(s: &str) -> Option<i32> {
@@ -276,7 +399,10 @@ impl Model {
              CREATE INDEX IF NOT EXISTS qso_msgs_ts ON qso_msgs(ts);
              CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
              CREATE TABLE IF NOT EXISTS grid_cache(call TEXT PRIMARY KEY, grid TEXT,
-                 how TEXT, ts INTEGER);",
+                 how TEXT, ts INTEGER);
+             CREATE TABLE IF NOT EXISTS places(call TEXT, grid TEXT, js8 INTEGER,
+                 statrep INTEGER, first INTEGER, last INTEGER);
+             CREATE INDEX IF NOT EXISTS places_call ON places(call);",
         )?;
         let mut m = Model { db: Some(db), ..Model::default() };
         m.load()?;
@@ -285,6 +411,25 @@ impl Model {
             m.spots.iter().filter(|s| !s.grid.is_empty()).map(|s| (s.call.clone(), s.grid.clone(), s.ts)).collect();
         for (call, g, ts) in old {
             m.learn_grid(&call, &g, GridHow::Js8Call, ts);
+        }
+        // Remembered JS8Call grids from before places were kept.
+        let known: Vec<(String, CacheRec)> =
+            m.cache.iter().filter(|(c, r)| r.how.strong() && !m.places.contains_key(*c)).map(|(c, r)| (c.clone(), r.clone())).collect();
+        for (call, r) in known {
+            m.note_place(&call, &r.grid, r.how, r.ts);
+        }
+        // StatReps in the stored days (also those from before StatRep grids
+        // counted), oldest first.
+        let mut srs: Vec<(String, String, GridHow, i64)> = m
+            .directed
+            .iter()
+            .map(|d| (&d.from, &d.text, d.ts))
+            .chain(m.band_text.iter().map(|b| (&b.call, &b.text, b.ts)))
+            .filter_map(|(f, t, ts)| grid_claim(f, t).filter(|c| c.2 == GridHow::StatRep).map(|(c, g, h)| (c, g, h, ts)))
+            .collect();
+        srs.sort_by_key(|x| x.3);
+        for (call, g, how, ts) in srs {
+            m.learn_grid(&call, &g, how, ts);
         }
         Ok(m)
     }
@@ -361,6 +506,16 @@ impl Model {
             .collect::<Result<_, _>>()?;
         drop(st);
         self.cache = rows.into_iter().collect();
+        let mut st = db.prepare("SELECT call,grid,js8,statrep,first,last FROM places ORDER BY last DESC")?;
+        let rows: Vec<(String, PlaceRec)> = st
+            .query_map([], |r| {
+                Ok((r.get(0)?, PlaceRec { grid: r.get(1)?, js8: r.get::<_, i64>(2)? != 0, statrep: r.get::<_, i64>(3)? != 0, first: r.get(4)?, last: r.get(5)? }))
+            })?
+            .collect::<Result<_, _>>()?;
+        drop(st);
+        for (call, p) in rows {
+            self.places.entry(call).or_default().push(p);
+        }
         for s in &self.spots {
             if matches!(s.source, Source::BandActivity | Source::CallActivity) {
                 self.seen.insert((s.call.clone(), s.source, s.ts));
@@ -413,8 +568,9 @@ impl Model {
     /// Forget every remembered callsign -> grid.
     pub fn clear_cache(&mut self) {
         self.cache.clear();
+        self.places.clear();
         if let Some(db) = &self.db {
-            let _ = db.execute_batch("DELETE FROM grid_cache; VACUUM;");
+            let _ = db.execute_batch("DELETE FROM grid_cache; DELETE FROM places; VACUUM;");
         }
         self.generation += 1;
     }
@@ -429,8 +585,13 @@ impl Model {
     pub fn clear_cache_older_than(&mut self, cutoff: i64) -> usize {
         let before = self.cache.len();
         self.cache.retain(|_, r| r.ts >= cutoff);
+        for list in self.places.values_mut() {
+            list.retain(|p| p.last >= cutoff);
+        }
+        self.places.retain(|_, l| !l.is_empty());
         if let Some(db) = &self.db {
             let _ = db.execute("DELETE FROM grid_cache WHERE ts < ?1", [cutoff]);
+            let _ = db.execute("DELETE FROM places WHERE last < ?1", [cutoff]);
             let _ = db.execute_batch("VACUUM;");
         }
         self.generation += 1;
@@ -476,26 +637,32 @@ impl Model {
     /// - the same grid again just updates when it was last heard;
     /// - a 4-character grid never replaces the 6-character grid inside it,
     ///   and a 6-character one replaces its own 4-character square;
-    /// - a grid from message text never replaces JS8Call's own grid;
+    /// - a grid from message text never replaces JS8Call's own grid or a
+    ///   StatRep grid; between those two the newer wins;
     /// - an older decode (from JS8Call's history lists) never replaces a newer one.
+    ///
+    /// JS8Call and StatRep grids are also added to the station's places.
     pub fn learn_grid(&mut self, call: &str, grid: &str, how: GridHow, ts: i64) {
         let g = grid::clean_grid(grid);
         if g.is_empty() || call.is_empty() || call.len() > 12 || call == self.my_call {
             return;
+        }
+        if how.strong() {
+            self.note_place(call, &g, how, ts);
         }
         let new = match self.cache.get(call) {
             None => CacheRec { grid: g, how, ts },
             Some(old) => {
                 let same_place = old.grid.starts_with(&g) || g.starts_with(&old.grid);
                 if same_place {
-                    if ts <= old.ts && !(how == GridHow::Js8Call && old.how == GridHow::Text) {
+                    if ts <= old.ts && !(how.strong() && old.how == GridHow::Text) {
                         return;
                     }
                     let grid = if g.len() >= old.grid.len() { g } else { old.grid.clone() };
-                    let how = if how == GridHow::Js8Call { how } else { old.how };
+                    let how = if how.strong() { how } else { old.how };
                     CacheRec { grid, how, ts: ts.max(old.ts) }
                 } else {
-                    if ts < old.ts || (how == GridHow::Text && old.how == GridHow::Js8Call) {
+                    if ts < old.ts || (how == GridHow::Text && old.how.strong()) {
                         return;
                     }
                     CacheRec { grid: g, how, ts }
@@ -514,6 +681,47 @@ impl Model {
         if moved {
             self.generation += 1;
         }
+    }
+
+    /// Add a place the station was heard from. A grid in the same place as
+    /// one already kept (4 characters inside 6, or the same) updates it.
+    fn note_place(&mut self, call: &str, g: &str, how: GridHow, ts: i64) {
+        let list = self.places.entry(call.to_string()).or_default();
+        let before = list.clone();
+        match list.iter_mut().find(|p| p.grid.starts_with(g) || g.starts_with(&p.grid)) {
+            Some(p) => {
+                if g.len() > p.grid.len() {
+                    p.grid = g.to_string();
+                }
+                p.js8 |= how == GridHow::Js8Call;
+                p.statrep |= how == GridHow::StatRep;
+                p.first = p.first.min(ts);
+                p.last = p.last.max(ts);
+            }
+            None => list.push(PlaceRec {
+                grid: g.to_string(),
+                js8: how == GridHow::Js8Call,
+                statrep: how == GridHow::StatRep,
+                first: ts,
+                last: ts,
+            }),
+        }
+        list.sort_by(|a, b| b.last.cmp(&a.last));
+        list.truncate(MAX_PLACES);
+        if *list == before {
+            return;
+        }
+        let list = list.clone();
+        if let Some(db) = &self.db {
+            let _ = db.execute("DELETE FROM places WHERE call=?1", [call]);
+            for p in &list {
+                let _ = db.execute(
+                    "INSERT INTO places(call,grid,js8,statrep,first,last) VALUES(?1,?2,?3,?4,?5,?6)",
+                    params![call, p.grid, p.js8 as i64, p.statrep as i64, p.first, p.last],
+                );
+            }
+        }
+        self.generation += 1;
     }
 
     fn add_spot(&mut self, h: &Heard, ts: i64, source: Source) {
@@ -659,11 +867,11 @@ impl Model {
         let rsnr = int_text(&d.extra);
         // JS8Call's own GRID field goes with the spot; a grid in the text is
         // remembered separately and never beats JS8Call's.
-        if d.grid.is_empty()
-            && d.from != self.my_call
-            && let Some(g) = text_grid(&d.text)
+        if d.from != self.my_call
+            && let Some((call, g, how)) = grid_claim(&d.from, &d.text)
+            && (how != GridHow::Text || d.grid.is_empty())
         {
-            self.learn_grid(&d.from, &g, GridHow::Text, now);
+            self.learn_grid(&call, &g, how, now);
         }
         let h = Heard {
             call: d.from.clone(),
@@ -714,11 +922,11 @@ impl Model {
                 continue; // already have this decode
             }
             self.add_spot(&h, ts, Source::BandActivity);
-            if h.grid.is_empty()
-                && band_text_has_grid(&h.text)
-                && let Some(g) = text_grid(&h.text)
+            if band_text_has_grid(&h.text)
+                && let Some((call, g, how)) = grid_claim(&h.call, &h.text)
+                && (how != GridHow::Text || h.grid.is_empty())
             {
-                self.learn_grid(&h.call, &g, GridHow::Text, ts);
+                self.learn_grid(&call, &g, how, ts);
             }
             self.add_band_text(BandTextRec {
                 call: h.call.clone(),
@@ -798,6 +1006,26 @@ mod tests {
             Some(StatRepIn::Forwarded("N0SRCX".into()))
         );
         assert_eq!(statrep_in("W6MZT: @HB HEARTBEAT EM78"), None);
+        assert_eq!(statrep_grid("N0SRCX: @MAGNET ,EM83CV,3,T31,321311111331,GA,{&%}").as_deref(), Some("EM83CV"));
+        assert_eq!(statrep_grid("N0SRCX: @MAGNET ,,3,T31,321311111331,FN31 OK,{&%}"), None);
+        assert_eq!(text_grid("K4RELY: @MAGNET ,EM83CV,3,T31,321311111331,GA,N0SRCX,{F%}"), None);
+        // Newer CommStat forwards: original callsign first.
+        let heard = "K4RELY: N0ORIG: @AMRRON ,EM68,1,Q39,+,OK - Forwarded By: K4RELY,{F%} ♢";
+        assert_eq!(statrep_in(heard), Some(StatRepIn::Forwarded("N0ORIG".into())));
+        assert_eq!(grid_claim("K4RELY", heard), Some(("N0ORIG".into(), "EM68".into(), GridHow::StatRep)));
+        let net = "N0ORIG: @AMRRON ,EM68,1,Q39,+,OK - Forwarded By: K4RELY,{F%}";
+        assert_eq!(statrep_in(net), Some(StatRepIn::Forwarded("N0ORIG".into())));
+        // JS8Call's doubled callsign is not a forward.
+        assert_eq!(statrep_in("K4RELY: K4RELY: @AMRRON ,EM68,1,Q39,+,OK,{&%}"), Some(StatRepIn::Own));
+        // Scope.
+        assert_eq!(statrep_scope("N0SRCX: @MAGNET ,EM83CV,3,T31,321311111331,GA,{&%}"), Some(3));
+        assert!(statrep_locates("N0SRCX: @MAGNET ,EM83CV,3,T31,+,GA,{&%}"));
+        assert!(!statrep_locates("N0SRCX: @MAGNET ,EM83CV,4,T31,+,GA,{&%}"));
+        assert_eq!(grid_claim("N0SRCX", "N0SRCX: @MAGNET ,EM83CV,5,T31,+,GA,{&%}"), None);
+        assert_eq!(
+            grid_claim("K4RELY", "K4RELY: @MAGNET ,EM83CV,3,T31,321311111331,GA,N0SRCX,{F%}"),
+            Some(("N0SRCX".into(), "EM83CV".into(), GridHow::StatRep))
+        );
     }
 
     #[test]

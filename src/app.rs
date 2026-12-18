@@ -324,6 +324,38 @@ fn log_hours_name(h: i64) -> &'static str {
     }
 }
 
+/// The StatRep grid and how it compares with what we know of the station
+/// (JS8Call grid, licence address, other places), for the station window:
+/// (line, hover text).
+fn statrep_grid_line(sr: &stations::StatRep, places: &[crate::model::PlaceRec]) -> (String, String) {
+    use stations::SrCheck;
+    let g = &sr.grid;
+    let why = "CommStat fills the StatRep grid from the sender's JS8Call grid, \
+               but the operator can type a different one. StatReps with scope \
+               My QTH, Community or County place the station; Region and \
+               Other Location ones don't.";
+    let line = match sr.check(places) {
+        SrCheck::NotUsed(4) => format!("StatRep grid {g} — Region report, not used for their location"),
+        SrCheck::NotUsed(_) => format!("StatRep grid {g} — Other Location report, not where they are"),
+        _ if g.is_empty() => "StatRep had no grid".to_string(),
+        SrCheck::Js8Call => format!("StatRep grid {g} ✔ same as their JS8Call grid"),
+        SrCheck::Licence => format!("StatRep grid {g} ✔ near their licence address"),
+        SrCheck::KnownPlace(_) => format!("StatRep grid {g} ✔ a place they've been heard from before"),
+        SrCheck::NewPlace { js8, town } => {
+            let mut t = format!("StatRep grid {g} ⚠ a new place for this station");
+            if !js8.is_empty() {
+                t += &format!("\nlast JS8Call grid {js8}");
+            }
+            if !town.is_empty() {
+                t += &format!("\nlicence address {town}");
+            }
+            t
+        }
+        SrCheck::Unchecked => format!("StatRep grid {g} — not confirmed (nothing to check it against yet)"),
+    };
+    (line, why.to_string())
+}
+
 /// A station's point: a circle, or a diamond for a station that sent a
 /// StatRep. Hollow when placed from a licence address.
 fn station_point(painter: &egui::Painter, pos: Pos2, radius: f32, diamond: bool, hollow: bool, col: Color32, bg: Color32) {
@@ -1891,6 +1923,8 @@ impl MapApp {
                         text += &format!("\nforwarded by {v}");
                     }
                     ui.label(RichText::new(text).color(STATREP_RED).strong()).on_hover_text("Open CommStat to read it.");
+                    let (line, tip) = statrep_grid_line(sr, &st.places);
+                    ui.label(RichText::new(line).small()).on_hover_text(tip);
                 }
                 let mut jump: Option<String> = None;
                 for q in self.qsos.iter().filter(|q| q.a == st.call || q.b == st.call) {
@@ -1921,6 +1955,7 @@ impl MapApp {
                     let day = |ts: i64| chrono::DateTime::from_timestamp_millis(ts).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default();
                     match st.loc {
                         Loc::Js8Call => ui.label(format!("{} (from JS8Call)", st.grid)),
+                        Loc::StatRep => ui.label(format!("{} (from their StatRep, {})", st.grid, day(st.loc_ts))),
                         Loc::Text => ui.label(format!("{} (in their message)", st.grid)),
                         Loc::Cache => ui.label(format!("{} (remembered, heard {})", st.grid, day(st.loc_ts))),
                         Loc::Fcc | Loc::Ised => ui.label(format!(
@@ -1932,6 +1967,24 @@ impl MapApp {
                         Loc::None => ui.label("unknown — not on map"),
                     };
                     ui.end_row();
+                    let others: Vec<String> = st
+                        .places
+                        .iter()
+                        .filter(|p| !(p.grid.starts_with(&st.grid) || (!st.grid.is_empty() && st.grid.starts_with(&p.grid))) || !st.loc.from_station())
+                        .map(|p| {
+                            let how = match (p.js8, p.statrep) {
+                                (true, true) => "JS8Call + StatRep",
+                                (true, false) => "JS8Call",
+                                _ => "StatRep",
+                            };
+                            format!("{} ({how}, last {})", p.grid, day(p.last))
+                        })
+                        .collect();
+                    if !others.is_empty() {
+                        ui.label("Also heard from");
+                        ui.label(others.join("\n")).on_hover_text("Other places this station has been heard from (its JS8Call grid or a StatRep), kept like the remembered grids.");
+                        ui.end_row();
+                    }
                     ui.label("I hear them");
                     ui.label(RichText::new(format!("{:+.0} dB", st.snr_rx)).strong());
                     ui.end_row();
