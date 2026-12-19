@@ -5,6 +5,9 @@
 #   cargo build --release
 #   tools/install-linux.sh [--desktop]
 #
+# Also works from an unpacked release download (the program sits next to
+# the tools folder there).
+#
 # Run it again after each new build to update. tools/install-linux.sh
 # --uninstall removes everything it installed (your settings and data stay).
 set -euo pipefail
@@ -23,12 +26,16 @@ if [[ "${1:-}" == "--uninstall" ]]; then
     exit 0
 fi
 
-if [[ ! -x target/release/$NAME ]]; then
+if [[ -x target/release/$NAME ]]; then
+    PROG="target/release/$NAME"      # built from source
+elif [[ -x $NAME ]]; then
+    PROG="$NAME"                     # unpacked release download
+else
     echo "Build it first: cargo build --release" >&2
     exit 1
 fi
 
-install -Dm755 "target/release/$NAME" "$BIN/$NAME"
+install -Dm755 "$PROG" "$BIN/$NAME"
 install -Dm644 "assets/icon/$NAME.svg" "$ICONS/scalable/apps/$NAME.svg"
 for n in 16 22 24 32 48 64 128 256 512; do
     install -Dm644 "assets/icon/$NAME-$n.png" "$ICONS/${n}x${n}/apps/$NAME.png"

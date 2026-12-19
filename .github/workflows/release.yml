@@ -1,0 +1,74 @@
+# Builds ready-made Linux and Windows copies when a version tag (v1.2.3) is
+# pushed, and puts them on a DRAFT GitHub release. Nothing is public until the
+# draft is published by hand on GitHub (or with `gh release edit TAG --draft=false`).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    # The oldest Ubuntu GitHub offers, so the program also starts on older
+    # distros (glibc 2.35: Ubuntu 22.04, Mint 21, Pop!_OS 22.04, Debian 12).
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libx11-dev libxcursor-dev libxrandr-dev \
+            libxi-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+          rustup update stable && rustup default stable
+      - name: Build
+        run: cargo build --release --locked
+      - name: Package
+        run: |
+          D="js8-mapaware-${GITHUB_REF_NAME}-linux-x86_64"
+          mkdir -p "$D/tools" "$D/assets"
+          cp target/release/js8-mapaware "$D/"
+          cp tools/install-linux.sh "$D/tools/"
+          cp -r assets/icon "$D/assets/"
+          cp LICENSE README.md docs/JS8-MapAware-User-Manual.pdf "$D/"
+          tar czf "$D.tar.gz" "$D"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: "*.tar.gz"
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: cargo build --release --locked
+      - name: Package
+        shell: pwsh
+        run: |
+          $D = "js8-mapaware-$env:GITHUB_REF_NAME-windows-x86_64"
+          New-Item -ItemType Directory $D | Out-Null
+          Copy-Item target/release/js8-mapaware.exe, LICENSE, README.md, docs/JS8-MapAware-User-Manual.pdf $D
+          Compress-Archive -Path $D -DestinationPath "$D.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: "*.zip"
+
+  release:
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft \
+            --title "JS8-MapAware $GITHUB_REF_NAME" \
+            --notes "Draft: release notes to be written." \
+            *.tar.gz *.zip

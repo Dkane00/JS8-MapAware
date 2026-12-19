@@ -20,10 +20,36 @@ See [NOTICE.md](NOTICE.md).
 
 ## Install
 
-There are no ready-made downloads yet, so JS8-MapAware is built from source.
-That takes one-time setup and a few minutes of compiling.
+### Ready-made download (easiest)
 
-### Linux (Debian, Ubuntu, Linux Mint, Pop!_OS…)
+Get the file for your system from the
+[Releases page](https://github.com/Dkane00/JS8-MapAware/releases/latest).
+No Rust or compiling needed.
+
+- **Linux** (64-bit PC, Ubuntu 22.04 / Mint 21 / Pop!_OS 22.04 or newer):
+  download `js8-mapaware-…-linux-x86_64.tar.gz`, then in a terminal:
+
+  ```sh
+  tar xzf js8-mapaware-*-linux-x86_64.tar.gz
+  cd js8-mapaware-*-linux-x86_64
+  tools/install-linux.sh --desktop
+  ```
+
+  This puts JS8-MapAware in the menu and an icon on the desktop. To update,
+  do the same with the newer download. To remove:
+  `tools/install-linux.sh --uninstall` (your settings and data are kept).
+- **Windows 10 / 11** (not yet tested): download
+  `js8-mapaware-…-windows-x86_64.zip`, unzip it and double-click
+  `js8-mapaware.exe`. Windows may warn about an unknown publisher the first
+  time: click **More info**, then **Run anyway**.
+
+The user manual (PDF) is in both downloads.
+
+### Build from source
+
+Building it yourself takes one-time setup and a few minutes of compiling.
+
+#### Linux (Debian, Ubuntu, Linux Mint, Pop!_OS…)
 
 1. Install the build tools and git:
 
@@ -59,7 +85,7 @@ That takes one-time setup and a few minutes of compiling.
 and `tools/install-linux.sh` again.
 **To remove:** `tools/install-linux.sh --uninstall` (your settings and data are kept).
 
-### Windows 10 / 11
+#### Windows 10 / 11
 
 > Not yet tested on Windows. The program uses nothing Linux-only, so it
 > should build and run, but please report how it goes.
@@ -256,8 +282,6 @@ itself: run `cargo build` before trying a change.
 - [ ] **Download map tiles inside JS8-MapAware.** For now users must get
   tiles with another program and choose the folder. Add a way to pick an area
   and zoom levels and download them, from a source that allows it.
-- [ ] **Ready-made downloads.** Publish a GitHub release with built programs
-  for Linux and Windows, so users don't have to install Rust and build it.
 
 ## JS8Call API notes (learned on the air)
 
