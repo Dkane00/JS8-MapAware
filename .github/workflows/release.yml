@@ -61,6 +61,11 @@ jobs:
     needs: [linux, windows]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: docs/JS8-MapAware-User-Manual.pdf
+          sparse-checkout-cone-mode: false
+      - run: mv docs/JS8-MapAware-User-Manual.pdf .
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
@@ -71,4 +76,4 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft \
             --title "JS8-MapAware $GITHUB_REF_NAME" \
             --notes "Draft: release notes to be written." \
-            *.tar.gz *.zip
+            *.tar.gz *.zip JS8-MapAware-User-Manual.pdf
