@@ -12,6 +12,8 @@ use crate::msglog;
 use crate::mcforms::{self, Catalog};
 use crate::stations::{self, Kind, Loc, McHeard, Qso, StationView};
 use crate::tiles::TileLayer;
+
+mod tile_download;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Key, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2,
 };
@@ -97,6 +99,14 @@ pub struct Settings {
     pub window_maximized: bool,
     /// Screen pixels per window point when it was saved (display scaling).
     pub window_scale: f32,
+    /// Download Map Tiles: another server (else the USGS National Map),
+    /// which USGS map, the other server's address, where to save, zooms.
+    pub dl_custom: bool,
+    pub dl_usgs_map: usize,
+    pub dl_url: String,
+    pub dl_folder: Option<PathBuf>,
+    pub dl_min_z: u8,
+    pub dl_max_z: u8,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -133,6 +143,12 @@ impl Default for Settings {
             window: None,
             window_maximized: false,
             window_scale: 1.0,
+            dl_custom: false,
+            dl_usgs_map: 0,
+            dl_url: String::new(),
+            dl_folder: None,
+            dl_min_z: 0,
+            dl_max_z: 12,
         }
     }
 }
@@ -508,6 +524,9 @@ pub struct MapApp {
     /// The message log window and its filters.
     win_log: bool,
     win_groups: bool,
+    /// Download Map Tiles window and its state.
+    win_dl: bool,
+    dl: tile_download::DlUi,
     /// Callsign → watched groups it sent to in the time window.
     group_of: HashMap<String, Vec<String>>,
     new_group: String,
@@ -603,6 +622,8 @@ impl MapApp {
             win_db: false,
             win_log: false,
             win_groups: false,
+            win_dl: false,
+            dl: Default::default(),
             group_of: HashMap::new(),
             new_group: String::new(),
             group_note: String::new(),
@@ -998,6 +1019,10 @@ impl MapApp {
                 self.win_map = true;
                 ui.close();
             }
+            if ui.button("Download Map Tiles…").on_hover_text("Download map tiles for an area, to use offline").clicked() {
+                self.open_tile_download();
+                ui.close();
+            }
             if ui.button("Callsign Lookup…").on_hover_text("FCC / ISED licence data for stations that never sent a grid").clicked() {
                 self.win_lic = true;
                 ui.close();
@@ -1031,6 +1056,10 @@ impl MapApp {
         self.settings_window(ctx, "Callsign Lookup", |m| &mut m.win_lic, Pos2::new(x - 80.0, y + 80.0), Self::licence_section);
         self.settings_window(ctx, "Grid Database", |m| &mut m.win_db, Pos2::new(x - 120.0, y + 120.0), Self::database_section);
         self.settings_window(ctx, "Groups", |m| &mut m.win_groups, Pos2::new(x - 160.0, y + 160.0), Self::groups_section);
+        self.settings_window(ctx, "Download Map Tiles", |m| &mut m.win_dl, Pos2::new(x - 60.0, y + 20.0), Self::tile_download_section);
+        if !self.win_dl {
+            self.dl.drawing = false;
+        }
     }
 
     fn settings_window(
@@ -1138,6 +1167,9 @@ impl MapApp {
             .clicked()
         {
             self.pick_folder(ui.ctx().clone());
+        }
+        if ui.button("Download tiles…").on_hover_text("Download map tiles for an area (USGS National Map or another server)").clicked() {
+            self.open_tile_download();
         }
         ui.label("Tile brightness in the dark theme");
         ui.add(egui::Slider::new(&mut self.s.tile_brightness, TILE_BRIGHTNESS_MIN..=100).suffix("%"))
@@ -1550,10 +1582,12 @@ impl MapApp {
         let pal = if dark { &DARK } else { &LIGHT };
 
         // ── Pan and zoom ──
-        if response.dragged() || (response.hovered() && ui.input(|i| i.smooth_scroll_delta.y != 0.0)) {
+        // While drawing a download area, dragging draws instead of panning.
+        let drawing = self.dl_draw_input(ui, &response);
+        if !drawing && response.dragged() || (response.hovered() && ui.input(|i| i.smooth_scroll_delta.y != 0.0)) {
             self.fit_pending = false;
         }
-        if response.dragged() {
+        if !drawing && response.dragged() {
             let d = response.drag_delta();
             let sc = self.scale();
             self.s.cx -= d.x as f64 / sc;
@@ -1848,6 +1882,10 @@ impl MapApp {
         // Legend, bottom-left (only what is switched on).
         if self.s.legend {
             self.draw_legend(&painter, rect, dark, pal);
+        }
+        self.dl_draw_area(&painter);
+        if drawing {
+            return;
         }
 
         // ── Clicks and hover ──
@@ -2477,6 +2515,7 @@ impl eframe::App for MapApp {
             }
         }
         self.check_picked(ctx);
+        self.dl_logic(ctx);
         self.apply_theme(ctx);
         self.rebuild_if_needed();
         self.keys(ctx);
@@ -2498,6 +2537,9 @@ impl eframe::App for MapApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.client.stop();
+        if let Some(d) = &self.dl.running {
+            d.cancel();
+        }
         self.s.save();
     }
 }

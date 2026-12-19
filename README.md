@@ -15,7 +15,9 @@ See [NOTICE.md](NOTICE.md).
 - Pink outline and dashed line for stations working each other
 - Color tabs for the JS8Call groups (@MAGNET, @AMRRON…) each station sends to
 - A searchable message log of everything heard
-- Built-in offline world map, or your own map tiles (MBTiles or z/x/y folders)
+- Built-in offline world map, or detailed map tiles: download them inside the
+  app (USGS National Map, or a tile server of your choice) or use your own
+  (MBTiles or z/x/y folders)
 - Places stations that never send a grid at their FCC / ISED licence address
 
 ## Install
@@ -146,6 +148,8 @@ The **Settings** menu opens a small window for each group:
   JS8Call; untick *Use the callsign and grid from JS8Call* to type your own.
 - **Map & Colors…** — built-in map or map tiles, the tile folder, tile
   brightness in the dark theme, and Auto / Dark / Light colors.
+- **Download Map Tiles…** — download tiles for an area to use offline (see
+  below).
 - **Callsign Lookup…** — download, update or delete the FCC / ISED data.
 - **Groups…** — the JS8Call groups watched, their colors (see below).
 - **Grid Database…** — how much is stored, clear the heard stations or the
@@ -275,13 +279,20 @@ itself: run `cargo build` before trying a change.
   together; a folder without them is read as `z/x/y.png` / `.jpg` tiles.
   Missing zoom levels are filled by scaling up the nearest lower-zoom tile.
   The folder is remembered; switch back to the built-in map any time.
+- **Map tile downloader (done 2026-12-18):** *Settings ▸ Download Map Tiles…*
+  saves tiles into an `.mbtiles` file (TMS rows, like SitRepMapper's).
+  Default source: the **USGS National Map** (Topo, Imagery or Shaded relief;
+  public domain, US only, zoom 0–16). Or any tile server address with `{z}`,
+  `{x}`, `{y}` (or `{-y}`) — only one whose terms allow downloading. Area =
+  the map view or a box dragged on the map; tile count and size shown first
+  (confirm over 100,000, limit 1,000,000). Four downloads at a time, retries
+  when the server is busy, tiles already in the file skipped (so Stop and
+  download again carries on). The map switches to the folder when done.
 - Phase 4 (started): StatRep diamonds, MCForms (badge + decoded form window), QSO lines between other stations, message log, group colors and group filter. Phase 4 done.
 
 ### To do
 
-- [ ] **Download map tiles inside JS8-MapAware.** For now users must get
-  tiles with another program and choose the folder. Add a way to pick an area
-  and zoom levels and download them, from a source that allows it.
+- [x] **Download map tiles inside JS8-MapAware** (done 2026-12-18).
 
 ## JS8Call API notes (learned on the air)
 

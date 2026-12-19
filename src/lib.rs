@@ -16,4 +16,5 @@ pub mod msglog;
 pub mod screens;
 pub mod model;
 pub mod stations;
+pub mod tiledl;
 pub mod tiles;
