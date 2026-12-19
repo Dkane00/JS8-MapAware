@@ -255,6 +255,15 @@ itself: run `cargo build` before trying a change.
 `assets/basemap.json` is made from Natural Earth (public domain) by
 `tools/make_basemap.py`; its header says which four files to download.
 
+## Version history
+
+- **0.1.1** (2026-12-19) — download map tiles inside the app
+  (*Settings ▸ Download Map Tiles…*): USGS National Map (Topo, Imagery or
+  Shaded relief) or a tile server of your choice, for the map view or a box
+  you draw. User manual updated.
+- **0.1.0** (2026-12-18) — first release, with ready-made Linux and Windows
+  downloads.
+
 ## Development status
 
 - **Phase 1 (done):** connects to JS8Call, keeps 7 days of stations, and works
