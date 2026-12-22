@@ -1789,9 +1789,10 @@ impl MapApp {
                 painter.circle_stroke(pos, radius + 6.0, Stroke::new(2.0, ui.visuals().strong_text_color()));
             }
             // Hollow = placed from a licence address, like Spotter.
-            let diamond = p.st.statrep.is_some() && self.s.sr_badges;
+            // Only a StatRep inside the time filter makes a diamond.
+            let diamond = p.st.statrep_recent && self.s.sr_badges;
             station_point(&painter, pos, radius, diamond, !p.st.loc.from_station(), col, kind_chip_bg(p.st.kind, dark));
-            if let Some(f) = p.st.mcforms.first()
+            if let Some(f) = p.st.recent_mcforms().first()
                 && self.s.mcf_badges
                 && !self.s.labels
             {
@@ -1823,7 +1824,7 @@ impl MapApp {
                 };
                 let tab_w = tabs.len() as f32 * 5.5;
                 let mut r = Rect::from_min_size(pos + Vec2::new(radius + 4.0, -g.size().y / 2.0 - 1.0), g.size() + Vec2::new(8.0 + tab_w, 2.0));
-                let mcf = if self.s.mcf_badges { mcf_badge_text(&p.st.mcforms) } else { String::new() };
+                let mcf = if self.s.mcf_badges { mcf_badge_text(p.st.recent_mcforms()) } else { String::new() };
                 let h = r.height();
                 let mut badge_w = 0.0;
                 if !mcf.is_empty() {
@@ -1853,7 +1854,7 @@ impl MapApp {
                 painter.galley(r.min + Vec2::new(4.0 + tab_w, 1.0), g, pal.chip_text);
                 let mut label = r;
                 if !mcf.is_empty() {
-                    let b = badge(&painter, &mcf, mcf_color(&p.st.mcforms[0].msg.form_id), label.max.x + 2.0, r.center().y, h);
+                    let b = badge(&painter, &mcf, mcf_color(&p.st.recent_mcforms()[0].msg.form_id), label.max.x + 2.0, r.center().y, h);
                     badge_hits.push((b.expand(1.0), p.st.call.clone()));
                     label = label.union(b);
                 }
@@ -1901,7 +1902,7 @@ impl MapApp {
         if let Some(hp) = response.hover_pos() {
             if let Some(call) = on_badge(hp) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                let tip = self.stations.iter().find(|p| p.st.call == call).and_then(|p| p.st.mcforms.first()).map(|f| {
+                let tip = self.stations.iter().find(|p| p.st.call == call).and_then(|p| p.st.recent_mcforms().first()).map(|f| {
                     format!("{call}: {} {} — click to read", f.msg.form_id, self.forms.get(&f.msg.form_id).map(|x| x.title.as_str()).unwrap_or("(unknown form)"))
                 });
                 response.clone().on_hover_text(tip.unwrap_or(call));
@@ -1914,7 +1915,7 @@ impl MapApp {
             && let Some(cp) = response.interact_pointer_pos()
         {
             if let Some(call) = on_badge(cp) {
-                if let Some(f) = self.stations.iter().find(|p| p.st.call == call).and_then(|p| p.st.mcforms.first()).cloned() {
+                if let Some(f) = self.stations.iter().find(|p| p.st.call == call).and_then(|p| p.st.recent_mcforms().first()).cloned() {
                     self.form_view = Some((call, f));
                 }
             } else {

@@ -78,13 +78,25 @@ pub struct StationView {
     pub decodes: usize,
     /// A CommStat StatRep came in for this station (last 7 days).
     pub statrep: Option<StatRep>,
+    /// That StatRep came in inside the time window (the map's diamond).
+    pub statrep_recent: bool,
     /// Every place the station has been heard from (JS8Call and StatRep
     /// grids, kept forever), newest first.
     pub places: Vec<crate::model::PlaceRec>,
     /// MCForms this station sent (last 7 days), newest first.
     pub mcforms: Vec<McHeard>,
+    /// How many of those (the newest) came in inside the time window (the
+    /// map's MCForm badge).
+    pub mcforms_recent: usize,
     /// Other stations this one worked inside the time window (not us).
     pub qso_with: Vec<String>,
+}
+
+impl StationView {
+    /// The MCForms inside the time window, newest first (for the badge).
+    pub fn recent_mcforms(&self) -> &[McHeard] {
+        &self.mcforms[..self.mcforms_recent]
+    }
 }
 
 /// Two other stations working each other (messages heard inside the window).
@@ -367,8 +379,10 @@ pub fn build(m: &Model, window_ms: i64, now: i64) -> Vec<StationView> {
             snr_tx: None,
             via_hb: false,
             statrep: None,
+            statrep_recent: false,
             places: Vec::new(),
             mcforms: Vec::new(),
+            mcforms_recent: 0,
             qso_with: Vec::new(),
             dial,
             offset,
@@ -488,6 +502,7 @@ pub fn build(m: &Model, window_ms: i64, now: i64) -> Vec<StationView> {
             v.latlon = grid::grid_to_latlon(&v.grid);
             v.via_hb = via_hb.contains(v.call.as_str());
             v.statrep = statreps.get(v.call.as_str()).or_else(|| statreps.get(base_call(&v.call))).cloned();
+            v.statrep_recent = v.statrep.as_ref().is_some_and(|sr| sr.ts >= cutoff);
             v.places = m.places.get(&v.call).or_else(|| m.places.get(&b)).cloned().unwrap_or_default();
             if let Some(sr) = &mut v.statrep {
                 // The station's JS8Call grid: heard in the stored days, or
@@ -502,6 +517,7 @@ pub fn build(m: &Model, window_ms: i64, now: i64) -> Vec<StationView> {
                 });
             }
             v.mcforms = forms.get(v.call.as_str()).cloned().unwrap_or_default();
+            v.mcforms_recent = v.mcforms.iter().take_while(|f| f.ts >= cutoff).count();
             v.qso_with = partners.get(v.call.as_str()).cloned().unwrap_or_default();
             if hears_me.contains(&v.call) || hears_me.contains(&b) {
                 v.kind = Kind::Mutual;
@@ -666,6 +682,24 @@ mod tests {
     }
 
     #[test]
+    fn mcform_badge_only_inside_window() {
+        let mut m = model();
+        let now = 10 * H;
+        let old = "N2TEST: @SITREP F!104 100 ST[NJ]GR[FN20] #LLBK";
+        m.apply(Event::Directed(Directed { from: "N2TEST".into(), to: "@SITREP".into(), text: old.into(), ..Directed::default() }), now - 5 * H);
+        m.apply(Event::Spot(Heard { call: "N2TEST".into(), snr: -8.0, ..Heard::default() }), now - 60_000);
+        let v = build(&m, H, now);
+        let n2 = v.iter().find(|s| s.call == "N2TEST").unwrap();
+        assert_eq!(n2.mcforms.len(), 1, "still listed in the station details");
+        assert!(n2.recent_mcforms().is_empty(), "no badge: older than the window");
+        let new = "N2TEST: @SITREP F!305 12 GR[FN20] #LLBM";
+        m.apply(Event::Directed(Directed { from: "N2TEST".into(), to: "@SITREP".into(), text: new.into(), ..Directed::default() }), now - 30_000);
+        let v = build(&m, H, now);
+        let n2 = v.iter().find(|s| s.call == "N2TEST").unwrap();
+        assert_eq!(n2.recent_mcforms().iter().map(|h| h.msg.form_id.as_str()).collect::<Vec<_>>(), vec!["F!305"]);
+    }
+
+    #[test]
     fn statreps_marked_once_and_forwarded() {
         let mut m = model();
         let now = 10 * H;
@@ -682,6 +716,22 @@ mod tests {
         let kn = v.iter().find(|s| s.call == "N4FWDX").unwrap();
         assert_eq!(kn.statrep.as_ref().and_then(|s| s.via.clone()), Some("K4RELY".into()));
         assert!(v.iter().find(|s| s.call == "K4RELY").unwrap().statrep.is_none());
+    }
+
+    #[test]
+    fn statrep_diamond_only_inside_window() {
+        let mut m = model();
+        let now = 10 * H;
+        let sr = "N0SRCX: @MAGNET ,EM83CV,3,T31,321311111331,GA,{&%}";
+        // A StatRep 5 hours ago, then only a heartbeat in the last hour.
+        m.apply(Event::Directed(Directed { from: "N0SRCX".into(), to: "@MAGNET".into(), text: sr.into(), snr: -5.0, ..Directed::default() }), now - 5 * H);
+        m.apply(Event::Spot(Heard { call: "N0SRCX".into(), snr: -8.0, ..Heard::default() }), now - 60_000);
+        let one_hour = build(&m, H, now);
+        let st = one_hour.iter().find(|s| s.call == "N0SRCX").unwrap();
+        assert!(st.statrep.is_some(), "still listed in the station details");
+        assert!(!st.statrep_recent, "no diamond: the StatRep is older than the window");
+        let six_hours = build(&m, 6 * H, now);
+        assert!(six_hours.iter().find(|s| s.call == "N0SRCX").unwrap().statrep_recent);
     }
 
     #[test]

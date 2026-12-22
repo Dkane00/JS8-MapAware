@@ -156,14 +156,15 @@ The **Settings** menu opens a small window for each group:
   remembered grids (all of them, or only those not heard for 3 months,
   6 months, 1 year, 1 year 6 months or 2 years), and open the data folder.
 
-A station drawn as a **diamond** instead of a dot sent a CommStat StatRep in
-the last 7 days (same colors as the dots; hollow when placed from a licence
+A station drawn as a **diamond** instead of a dot sent a CommStat StatRep inside
+the time filter (same colors as the dots; hollow when placed from a licence
 address).
-The station info says when, and who forwarded it if it came second-hand.
+The station info says when, and who forwarded it if it came second-hand — it
+still lists an older StatRep (up to 7 days) after the diamond goes away.
 MapAware doesn't show the report itself — read it in CommStat.
 
 A small colored badge with a number, such as **104**, means the station sent
-that MCForm (JS8Spotter / SitRepNet micro form). The color is the form's
+that MCForm (JS8Spotter / SitRepNet micro form) inside the time filter. The color is the form's
 series, like Spotter: teal 1xx station / net, orange 3xx situation, purple
 5xx area assessment, blue 7xx group forms, gray others. With labels off it is
 a small colored corner on the dot.
