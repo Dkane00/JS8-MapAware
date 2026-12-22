@@ -71,8 +71,13 @@ fn run(host: &str, port: u16, model: &Arc<Mutex<Model>>, on_change: &OnChange, d
     while !stop.load(Ordering::Relaxed) {
         let addr = (host, port).to_socket_addrs().ok().and_then(|mut a| a.next());
         let stream = addr.and_then(|a| TcpStream::connect_timeout(&a, Duration::from_secs(5)).ok());
+        // Stopped while connecting (the address was changed in Settings):
+        // don't overwrite the new connection's status.
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
         let Some(mut stream) = stream else {
-            set_status(model, on_change, false, &format!("Not connected — JS8Call on {host}:{port} not answering, retrying"));
+            set_status(model, on_change, false, &format!("Not connected — JS8Call on {host}:{port} not answering, retrying (address: Settings > Connection and User)"));
             sleep_unless_stopped(RECONNECT, stop);
             continue;
         };
@@ -126,6 +131,9 @@ fn run(host: &str, port: u16, model: &Arc<Mutex<Model>>, on_change: &OnChange, d
                 last_purge = Instant::now();
                 model.lock().unwrap().purge(now_ms());
             }
+        }
+        if stop.load(Ordering::Relaxed) {
+            return;
         }
         set_status(model, on_change, false, "JS8Call connection lost — reconnecting");
         sleep_unless_stopped(RECONNECT, stop);

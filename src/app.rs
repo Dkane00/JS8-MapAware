@@ -107,7 +107,14 @@ pub struct Settings {
     pub dl_folder: Option<PathBuf>,
     pub dl_min_z: u8,
     pub dl_max_z: u8,
+    /// Where JS8Call's API is: IP address (or computer name) and TCP port.
+    pub js8_host: String,
+    pub js8_port: u16,
 }
+
+/// JS8Call's own defaults for its TCP API.
+pub const JS8_DEFAULT_HOST: &str = "127.0.0.1";
+pub const JS8_DEFAULT_PORT: u16 = 2442;
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct WatchedGroup {
@@ -149,6 +156,8 @@ impl Default for Settings {
             dl_folder: None,
             dl_min_z: 0,
             dl_max_z: 12,
+            js8_host: JS8_DEFAULT_HOST.into(),
+            js8_port: JS8_DEFAULT_PORT,
         }
     }
 }
@@ -171,6 +180,12 @@ impl Settings {
             s.tile_brightness = 100;
         }
         s.tile_brightness = s.tile_brightness.clamp(TILE_BRIGHTNESS_MIN, 100);
+        if s.js8_host.trim().is_empty() {
+            s.js8_host = JS8_DEFAULT_HOST.into();
+        }
+        if s.js8_port == 0 {
+            s.js8_port = JS8_DEFAULT_PORT;
+        }
         Some(s)
     }
     fn save(&self) {
@@ -539,6 +554,14 @@ pub struct MapApp {
     log_band: bool,
     edit_call: String,
     edit_grid: String,
+    /// JS8Call address being typed in Connection and User, and where the
+    /// client is connecting now (may come from --host / --port).
+    edit_host: String,
+    edit_port: String,
+    conn_host: String,
+    conn_port: u16,
+    dump: Option<PathBuf>,
+    repaint_ctx: egui::Context,
     /// A "really clear / delete?" question waiting for an answer.
     confirm: Option<Confirm>,
     /// Chosen age for clearing old remembered grids, in days.
@@ -561,12 +584,16 @@ const CACHE_AGES: &[(i64, &str)] =
     &[(91, "3 months"), (182, "6 months"), (365, "1 year"), (548, "1 year 6 months"), (730, "2 years")];
 
 impl MapApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, model: Arc<Mutex<Model>>, host: String, port: u16, dump: Option<PathBuf>) -> MapApp {
-        let ctx = cc.egui_ctx.clone();
-        let client = Client::start(host, port, model.clone(), Arc::new(move || ctx.request_repaint()), dump);
+    /// `host` / `port` come from --host / --port on the command line; when
+    /// not given, the address saved in Settings → Connection and User is used.
+    pub fn new(cc: &eframe::CreationContext<'_>, model: Arc<Mutex<Model>>, host: Option<String>, port: Option<u16>, dump: Option<PathBuf>) -> MapApp {
         let loaded = Settings::load();
         let fit_pending = loaded.is_none();
         let mut s = loaded.unwrap_or_default();
+        let conn_host = host.unwrap_or_else(|| s.js8_host.clone());
+        let conn_port = port.unwrap_or(s.js8_port);
+        let ctx = cc.egui_ctx.clone();
+        let client = Client::start(conn_host.clone(), conn_port, model.clone(), Arc::new(move || ctx.request_repaint()), dump.clone());
         let maximize_frames = if s.window_maximized { 20 } else { 0 };
         if !s.groups_seeded {
             // First run: watch the groups set in JS8Call.
@@ -635,6 +662,12 @@ impl MapApp {
             log_band: true,
             edit_call: String::new(),
             edit_grid: String::new(),
+            edit_host: conn_host.clone(),
+            edit_port: conn_port.to_string(),
+            conn_host,
+            conn_port,
+            dump,
+            repaint_ctx: cc.egui_ctx.clone(),
             confirm: None,
             cache_age_days: 365,
             maximize_frames,
@@ -901,7 +934,7 @@ impl MapApp {
             let tip = if self.my_dial > 0.0 {
                 format!("JS8Call is on {:.3} MHz — only stations on this band are shown.", self.my_dial / 1e6)
             } else {
-                "Your callsign and grid (Settings → User Info).".to_string()
+                "Your callsign and grid (Settings → Connection and User).".to_string()
             };
             ui.label(RichText::new(me).strong().size(18.0).color(MY_COLOR)).on_hover_text(tip);
             ui.separator();
@@ -1011,27 +1044,27 @@ impl MapApp {
     fn settings_menu(&mut self, ui: &mut egui::Ui) {
         ui.menu_button("Settings", |ui| {
             ui.set_min_width(200.0);
-            if ui.button("User Info…").on_hover_text("Your callsign and grid").clicked() {
+            if ui.button("Connection and User").on_hover_text("JS8Call's IP address and port, your callsign and grid").clicked() {
                 self.open_user_info();
                 ui.close();
             }
-            if ui.button("Map & Colors…").on_hover_text("Built-in map or map tiles, tile folder, dark / light").clicked() {
+            if ui.button("Map & Colors").on_hover_text("Built-in map or map tiles, tile folder, dark / light").clicked() {
                 self.win_map = true;
                 ui.close();
             }
-            if ui.button("Download Map Tiles…").on_hover_text("Download map tiles for an area, to use offline").clicked() {
+            if ui.button("Download Map Tiles").on_hover_text("Download map tiles for an area, to use offline").clicked() {
                 self.open_tile_download();
                 ui.close();
             }
-            if ui.button("Callsign Lookup…").on_hover_text("FCC / ISED licence data for stations that never sent a grid").clicked() {
+            if ui.button("Callsign Lookup").on_hover_text("FCC / ISED licence data for stations that never sent a grid").clicked() {
                 self.win_lic = true;
                 ui.close();
             }
-            if ui.button("Groups…").on_hover_text("JS8Call groups to watch, and their colors").clicked() {
+            if ui.button("Groups").on_hover_text("JS8Call groups to watch, and their colors").clicked() {
                 self.win_groups = true;
                 ui.close();
             }
-            if ui.button("Grid Database…").on_hover_text("Heard stations and remembered grids: what's stored, and clearing it").clicked() {
+            if ui.button("Grid Database").on_hover_text("Heard stations and remembered grids: what's stored, and clearing it").clicked() {
                 self.win_db = true;
                 self.confirm = None;
                 ui.close();
@@ -1043,6 +1076,8 @@ impl MapApp {
         if !self.win_user {
             self.edit_call = self.my_call.clone();
             self.edit_grid = self.my_grid.clone();
+            self.edit_host = self.conn_host.clone();
+            self.edit_port = self.conn_port.to_string();
         }
         self.win_user = true;
     }
@@ -1051,7 +1086,7 @@ impl MapApp {
     fn settings_windows(&mut self, ctx: &egui::Context) {
         let x = self.map_rect.right() - 480.0;
         let y = self.map_rect.top() + 10.0;
-        self.settings_window(ctx, "User Info", |m| &mut m.win_user, Pos2::new(x, y), Self::station_section);
+        self.settings_window(ctx, "Connection and User", |m| &mut m.win_user, Pos2::new(x, y), Self::connection_and_user_section);
         self.settings_window(ctx, "Map & Colors", |m| &mut m.win_map, Pos2::new(x - 40.0, y + 40.0), Self::map_section);
         self.settings_window(ctx, "Callsign Lookup", |m| &mut m.win_lic, Pos2::new(x - 80.0, y + 80.0), Self::licence_section);
         self.settings_window(ctx, "Grid Database", |m| &mut m.win_db, Pos2::new(x - 120.0, y + 120.0), Self::database_section);
@@ -1091,6 +1126,93 @@ impl MapApp {
     fn heading(ui: &mut egui::Ui, text: &str) {
         ui.add_space(4.0);
         ui.label(RichText::new(text).strong().size(16.0));
+    }
+
+    fn connection_and_user_section(&mut self, ui: &mut egui::Ui) {
+        Self::heading(ui, "JS8Call connection");
+        self.connection_section(ui);
+        ui.add_space(6.0);
+        ui.separator();
+        Self::heading(ui, "Your station");
+        self.station_section(ui);
+    }
+
+    /// Where to find JS8Call's API. Most people never change this: JS8Call
+    /// listens on 127.0.0.1 port 2442 unless set otherwise.
+    fn connection_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            RichText::new(
+                "The IP address and TCP port of JS8Call's API. Leave them at 127.0.0.1 and 2442 \
+                 unless JS8Call runs on another computer or you changed its port \
+                 (in JS8Call: File > Settings > Reporting, TCP Server).",
+            )
+            .weak(),
+        );
+        ui.add_space(2.0);
+        let red = Color32::from_rgb(0xe8, 0x40, 0x60);
+        egui::Grid::new("js8conn").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            ui.label("JS8Call IP address");
+            ui.add(egui::TextEdit::singleline(&mut self.edit_host).desired_width(180.0).hint_text(JS8_DEFAULT_HOST))
+                .on_hover_text("127.0.0.1 = this computer. For JS8Call on another computer, its IP address (e.g. 192.168.1.50).");
+            ui.end_row();
+            ui.label("JS8Call port");
+            ui.add(egui::TextEdit::singleline(&mut self.edit_port).desired_width(80.0).hint_text("2442"))
+                .on_hover_text("JS8Call's TCP Server port (2442 unless you changed it).");
+            ui.end_row();
+        });
+        let host = self.edit_host.trim().to_string();
+        let host_ok = !host.is_empty() && !host.contains(char::is_whitespace);
+        let port = self.edit_port.trim().parse::<u16>().ok().filter(|p| *p > 0);
+        if !host_ok {
+            ui.label(RichText::new("Type an IP address, e.g. 127.0.0.1.").small().color(red));
+        }
+        if port.is_none() {
+            ui.label(RichText::new("The port must be a number from 1 to 65535.").small().color(red));
+        }
+        let changed = host != self.conn_host || port != Some(self.conn_port);
+        let is_default = self.conn_host == JS8_DEFAULT_HOST && self.conn_port == JS8_DEFAULT_PORT;
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(host_ok && port.is_some() && changed, egui::Button::new("Save and Connect"))
+                .on_hover_text("Save this address and reconnect to JS8Call there")
+                .clicked()
+                && let Some(p) = port
+            {
+                self.reconnect(host.clone(), p);
+            }
+            if ui
+                .add_enabled(!is_default || changed, egui::Button::new("Use Defaults"))
+                .on_hover_text("Go back to 127.0.0.1 port 2442 and reconnect")
+                .clicked()
+            {
+                self.reconnect(JS8_DEFAULT_HOST.into(), JS8_DEFAULT_PORT);
+            }
+        });
+        let (dot, text) = if self.connected {
+            (Color32::from_rgb(0x26, 0xa8, 0x69), format!("Connected to JS8Call at {}:{}", self.conn_host, self.conn_port))
+        } else {
+            (red, format!("Not connected — trying {}:{}", self.conn_host, self.conn_port))
+        };
+        ui.label(RichText::new(text).color(dot));
+    }
+
+    /// Save a new JS8Call address and connect to it in place of the old one.
+    fn reconnect(&mut self, host: String, port: u16) {
+        self.client.stop();
+        self.s.js8_host = host.clone();
+        self.s.js8_port = port;
+        self.s.save();
+        self.conn_host = host.clone();
+        self.conn_port = port;
+        self.edit_host = host.clone();
+        self.edit_port = port.to_string();
+        self.model.lock().unwrap().set_connected(false, &format!("Connecting to JS8Call at {host}:{port}…"));
+        self.connected = false;
+        let model = self.model.clone();
+        // The client calls back from its own thread to redraw the window.
+        let ctx = self.repaint_ctx.clone();
+        self.client = Client::start(host, port, model, Arc::new(move || ctx.request_repaint()), self.dump.clone());
+        self.built_gen = u64::MAX;
     }
 
     fn station_section(&mut self, ui: &mut egui::Ui) {
@@ -1168,7 +1290,7 @@ impl MapApp {
         {
             self.pick_folder(ui.ctx().clone());
         }
-        if ui.button("Download tiles…").on_hover_text("Download map tiles for an area (USGS National Map or another server)").clicked() {
+        if ui.button("Download tiles").on_hover_text("Download map tiles for an area (USGS National Map or another server)").clicked() {
             self.open_tile_download();
         }
         ui.label("Tile brightness in the dark theme");
@@ -1293,7 +1415,7 @@ impl MapApp {
                 }
                 let list: Vec<(String, Color32, usize)> = self.s.groups.iter().map(|g| (g.name.clone(), Color32::from_rgb(g.color[0], g.color[1], g.color[2]), self.group_count(&g.name))).collect();
                 if list.is_empty() {
-                    ui.label(RichText::new("No groups watched yet: add them under Settings, Groups…").weak());
+                    ui.label(RichText::new("No groups watched yet: add them under Settings, Groups").weak());
                 }
                 for (name, color, n) in list {
                     ui.horizontal(|ui| {
@@ -1306,7 +1428,7 @@ impl MapApp {
                 }
                 ui.separator();
                 ui.checkbox(&mut self.s.group_colors, "Group colors on callsigns");
-                if ui.button("Edit groups…").clicked() {
+                if ui.button("Groups List").clicked() {
                     self.win_groups = true;
                     ui.close();
                 }

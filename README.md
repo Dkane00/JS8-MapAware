@@ -144,15 +144,20 @@ details. Colors follow the system light/dark setting unless you pick one.
 
 The **Settings** menu opens a small window for each group:
 
-- **User Info…** — your callsign and grid. By default they come from
-  JS8Call; untick *Use the callsign and grid from JS8Call* to type your own.
-- **Map & Colors…** — built-in map or map tiles, the tile folder, tile
+- **Connection and User** — where to find JS8Call, and your callsign and
+  grid. *JS8Call IP address* and *JS8Call port* default to JS8Call's own
+  127.0.0.1 and 2442; change them if JS8Call runs on another computer or you
+  changed its TCP Server port, then press *Save and Connect* (*Use Defaults*
+  goes back). `--host` / `--port` on the command line override them for that
+  run. The callsign and grid come from JS8Call by default; untick *Use the
+  callsign and grid from JS8Call* to type your own.
+- **Map & Colors** — built-in map or map tiles, the tile folder, tile
   brightness in the dark theme, and Auto / Dark / Light colors.
-- **Download Map Tiles…** — download tiles for an area to use offline (see
+- **Download Map Tiles** — download tiles for an area to use offline (see
   below).
-- **Callsign Lookup…** — download, update or delete the FCC / ISED data.
-- **Groups…** — the JS8Call groups watched, their colors (see below).
-- **Grid Database…** — how much is stored, clear the heard stations or the
+- **Callsign Lookup** — download, update or delete the FCC / ISED data.
+- **Groups** — the JS8Call groups watched, their colors (see below).
+- **Grid Database** — how much is stored, clear the heard stations or the
   remembered grids (all of them, or only those not heard for 3 months,
   6 months, 1 year, 1 year 6 months or 2 years), and open the data folder.
 
@@ -192,7 +197,7 @@ as a member of a group once it is heard sending to it in the time window, and
 its callsign gets a colored tab on the left for each group (up to three). The
 **Groups** button in the top bar shows one group's members only (the button
 then reads "@MAGNET only"; pick "All stations" to go back), and turns the tabs
-on or off. **Settings ▸ Groups…** changes the colors, adds or removes groups, and
+on or off. **Settings ▸ Groups** changes the colors, adds or removes groups, and
 can add the groups set in JS8Call again.
 
 The **Log** button (or `M`) opens the **Message Log**: every message heard in
@@ -215,7 +220,7 @@ the database.
 
 ## Licence data
 
-Open **Settings → Callsign Lookup…** and click **Download** (or run
+Open **Settings → Callsign Lookup** and click **Download** (or run
 `js8-mapaware --update-licences`). It downloads about 200 MB — the FCC and
 ISED amateur licence files and the GeoNames ZIP / postal code lists — builds
 `~/.local/share/JS8-MapAware/licences.db` (about 50 MB, only active
@@ -258,8 +263,14 @@ itself: run `cargo build` before trying a change.
 
 ## Version history
 
+- **0.1.3** (2026-12-22) — JS8Call's IP address and port can be set in the
+  app: *Settings ▸ Connection and User* (was *User Info*), default 127.0.0.1
+  port 2442. Menu items lose their "…"; the Groups menu's *Edit groups* is now
+  *Groups List*. User manual updated.
+- **0.1.2** (2026-12-21) — StatRep diamonds and MCForm badges only count
+  reports inside the time filter.
 - **0.1.1** (2026-12-19) — download map tiles inside the app
-  (*Settings ▸ Download Map Tiles…*): USGS National Map (Topo, Imagery or
+  (*Settings ▸ Download Map Tiles*): USGS National Map (Topo, Imagery or
   Shaded relief) or a tile server of your choice, for the map view or a box
   you draw. User manual updated.
 - **0.1.0** (2026-12-18) — first release, with ready-made Linux and Windows
@@ -289,7 +300,7 @@ itself: run `cargo build` before trying a change.
   together; a folder without them is read as `z/x/y.png` / `.jpg` tiles.
   Missing zoom levels are filled by scaling up the nearest lower-zoom tile.
   The folder is remembered; switch back to the built-in map any time.
-- **Map tile downloader (done 2026-12-18):** *Settings ▸ Download Map Tiles…*
+- **Map tile downloader (done 2026-12-18):** *Settings ▸ Download Map Tiles*
   saves tiles into an `.mbtiles` file (TMS rows, like SitRepMapper's).
   Default source: the **USGS National Map** (Topo, Imagery or Shaded relief;
   public domain, US only, zoom 0–16). Or any tile server address with `{z}`,

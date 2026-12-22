@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 struct Args {
-    host: String,
-    port: u16,
+    host: Option<String>,
+    port: Option<u16>,
     window_min: i64,
     db: PathBuf,
     dump: Option<PathBuf>,
@@ -30,8 +30,8 @@ struct Args {
 
 fn args() -> Args {
     let mut a = Args {
-        host: "127.0.0.1".into(),
-        port: 2442,
+        host: None,
+        port: None,
         window_min: 120,
         db: dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("JS8-MapAware").join("mapaware.db"),
         dump: None,
@@ -43,8 +43,8 @@ fn args() -> Args {
     while let Some(k) = it.next() {
         let mut v = || it.next().unwrap_or_else(|| { eprintln!("{k} needs a value"); std::process::exit(2) });
         match k.as_str() {
-            "--host" => a.host = v(),
-            "--port" => a.port = v().parse().expect("--port number"),
+            "--host" => a.host = Some(v()),
+            "--port" => a.port = Some(v().parse().expect("--port number")),
             "--window" => a.window_min = v().parse().expect("--window minutes"),
             "--db" => a.db = PathBuf::from(v()),
             "--dump" => a.dump = Some(PathBuf::from(v())),
@@ -167,7 +167,9 @@ fn main() {
         return;
     }
     println!("JS8-MapAware (receive only) — data file {}", a.db.display());
-    let _client = Client::start(a.host, a.port, model.clone(), Arc::new(|| {}), a.dump);
+    let host = a.host.unwrap_or_else(|| js8_mapaware::app::JS8_DEFAULT_HOST.into());
+    let port = a.port.unwrap_or(js8_mapaware::app::JS8_DEFAULT_PORT);
+    let _client = Client::start(host, port, model.clone(), Arc::new(|| {}), a.dump);
     let window_ms = a.window_min * 60_000;
     let mut lic = Licences::open(&licence::default_path());
     let mut last_gen = u64::MAX;
