@@ -40,7 +40,7 @@ No Rust or compiling needed.
   This puts JS8-MapAware in the menu and an icon on the desktop. To update,
   do the same with the newer download. To remove:
   `tools/install-linux.sh --uninstall` (your settings and data are kept).
-- **Windows 10 / 11** (not yet tested): download
+- **Windows 10 / 11**: download
   `js8-mapaware-…-windows-x86_64.zip`, unzip it and double-click
   `js8-mapaware.exe`. Windows may warn about an unknown publisher the first
   time: click **More info**, then **Run anyway**.
@@ -88,9 +88,6 @@ and `tools/install-linux.sh` again.
 **To remove:** `tools/install-linux.sh --uninstall` (your settings and data are kept).
 
 #### Windows 10 / 11
-
-> Not yet tested on Windows. The program uses nothing Linux-only, so it
-> should build and run, but please report how it goes.
 
 1. Install **Rust** from <https://rustup.rs> (run `rustup-init.exe`). When it
    asks, let it install the **Visual Studio C++ Build Tools**; it needs them.
