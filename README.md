@@ -172,7 +172,8 @@ series, like Spotter: teal 1xx station / net, orange 3xx situation, purple
 a small colored corner on the dot.
 **Click the badge to read the form** — MapAware decodes it against the form
 file and shows each question with its answer, the typed fields, the comment
-and when it was filled in. The station info lists the station's forms with an
+and when it was filled in (on the sender's own clock — MCForms don't carry
+UTC). The station info lists the station's forms with an
 **Open form** link. 34 forms are built in; to add or update one, put its
 `.txt` file in `~/.local/share/JS8-MapAware/forms` (read when MapAware
 starts — the form window's **Open forms folder** button opens it).

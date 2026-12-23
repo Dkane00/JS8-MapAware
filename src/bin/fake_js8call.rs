@@ -56,10 +56,11 @@ fn line(kind: &str, value: &str, params: Value) -> String {
     format!("{}\n", json!({"type": kind, "value": value, "params": params}))
 }
 
-/// MCForms "#MDHm" fill-in time code for a moment (UTC).
+/// MCForms "#MDHm" fill-in time code for a moment, on this computer's clock
+/// (real senders use their own local time, not UTC).
 fn datecode(ms: i64) -> String {
     use chrono::{Datelike, Timelike};
-    let t = chrono::DateTime::from_timestamp_millis(ms).unwrap();
+    let t = chrono::DateTime::from_timestamp_millis(ms).unwrap().with_timezone(&chrono::Local);
     let l = |v: u32| char::from(b'A' + v as u8);
     let day = if t.day() <= 26 { l(t.day() - 1) } else { char::from(b'0' + (t.day() - 27) as u8) };
     let m = t.minute() / 2;

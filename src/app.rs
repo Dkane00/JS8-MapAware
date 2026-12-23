@@ -2488,10 +2488,14 @@ impl MapApp {
                     ui.label(format!("{}  ({})", utc(f.ts), age(now_ms() - f.ts)));
                     ui.end_row();
                     if let Some(t) = mcforms::datecode_ms(&f.msg.datecode, f.ts) {
+                        // The sender's own clock time (not UTC), so time zones can
+                        // move it up to about 14 hours either way from "Heard".
                         ui.label("Filled in");
-                        let days = (f.ts - t) / 86_400_000;
+                        let days = (f.ts - t - 14 * 3_600_000) / 86_400_000;
                         let note = if days >= 1 { format!("  — {days} day{} before it was heard", if days == 1 { "" } else { "s" }) } else { String::new() };
-                        ui.label(format!("{}{note}", utc(t)));
+                        let wall = chrono::DateTime::from_timestamp_millis(t).map(|d| d.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default();
+                        ui.label(format!("{wall} (sender's clock){note}"))
+                            .on_hover_text("MCForms carry the time on the sender's own clock, not UTC");
                         ui.end_row();
                     }
                 });

@@ -15,7 +15,9 @@
 //! On the air only the answers go: `F!104 100 GR[EM78]ST[KY] comment #LBKA`
 //! — one character per question in order, typed fields as `XX[value]`, an
 //! optional comment, and `#MDHm`, when the form was filled in (month A–L,
-//! day A–Z then 0–4, hour A–X UTC, minute in 2-minute steps A–Z then 0–3).
+//! day A–Z then 0–4, hour A–X, minute in 2-minute steps A–Z then 0–3).
+//! That time is the **sender's own clock time, not UTC**: on real traffic
+//! a form heard at 18:53 UTC from Georgia carried `#LCN0` = 13:52.
 //!
 //! The built-in forms are the ones JS8Map Spotter 1.76 ships (JS8Spotter
 //! forms by KF7MIX, SitRepNet forms by KN4AM and others); a `.txt` file in
@@ -218,7 +220,12 @@ pub fn parse_message(text: &str) -> Option<Message> {
 }
 
 /// When the form was filled in, from its "#MDHm" code, in the year that
-/// puts it closest before `heard_ms` (a day of clock slack allowed).
+/// puts it closest before `heard_ms` (a day of slack allowed, which also
+/// covers the sender's time zone).
+///
+/// The code is the sender's local clock time and we don't know their time
+/// zone, so the result is that wall-clock time stored *as if* it were UTC:
+/// format it with `%Y-%m-%d %H:%M` and never compare it with real UTC times.
 pub fn datecode_ms(code: &str, heard_ms: i64) -> Option<i64> {
     use chrono::{Datelike, TimeZone, Utc};
     let c: Vec<char> = code.chars().collect();
@@ -338,10 +345,18 @@ mod tests {
 
     #[test]
     fn datecode() {
-        // 2026-12-12 01:20Z heard -> L L B K = Dec 12 01:20
+        // L L B K = Dec 12 01:20 on the sender's clock
         let heard = chrono::DateTime::parse_from_rfc3339("2026-12-12T02:00:00Z").unwrap().timestamp_millis();
         let t = datecode_ms("LLBK", heard).unwrap();
         assert_eq!(chrono::DateTime::from_timestamp_millis(t).unwrap().format("%Y-%m-%d %H:%M").to_string(), "2026-12-12 01:20");
+        // Real traffic: heard 18:53:57 UTC from Georgia (UTC-5), code = 13:52 local
+        let heard = chrono::DateTime::parse_from_rfc3339("2026-12-03T18:53:57Z").unwrap().timestamp_millis();
+        let t = datecode_ms("LCN0", heard).unwrap();
+        assert_eq!(chrono::DateTime::from_timestamp_millis(t).unwrap().format("%Y-%m-%d %H:%M").to_string(), "2026-12-03 13:52");
+        // A sender ahead of UTC (e.g. UTC+10) can look up to a day "later" than heard
+        let heard = chrono::DateTime::parse_from_rfc3339("2026-12-03T20:00:00Z").unwrap().timestamp_millis();
+        let t = datecode_ms("LDFA", heard).unwrap(); // Dec 4 05:00 on their clock
+        assert_eq!(chrono::DateTime::from_timestamp_millis(t).unwrap().format("%Y-%m-%d").to_string(), "2026-12-04");
         // A December form heard in January belongs to last year.
         let jan = chrono::DateTime::parse_from_rfc3339("2027-01-02T00:00:00Z").unwrap().timestamp_millis();
         assert!(chrono::DateTime::from_timestamp_millis(datecode_ms("LLBK", jan).unwrap()).unwrap().format("%Y").to_string() == "2026");
