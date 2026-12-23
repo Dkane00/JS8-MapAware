@@ -261,6 +261,9 @@ itself: run `cargo build` before trying a change.
 
 ## Version history
 
+- **0.1.4** (2026-12-22) — an MCForm's fill-in time is shown as the
+  sender's own clock time ("sender's clock"), not UTC: the `#MDHm` code is
+  the sender's local time. User manual updated.
 - **0.1.3** (2026-12-22) — JS8Call's IP address and port can be set in the
   app: *Settings ▸ Connection and User* (was *User Info*), default 127.0.0.1
   port 2442. Menu items lose their "…"; the Groups menu's *Edit groups* is now
