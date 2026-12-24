@@ -158,7 +158,7 @@ fn main() {
         let r = eframe::run_native(
             "JS8-MapAware",
             options,
-            Box::new(move |cc| Ok(Box::new(js8_mapaware::app::MapApp::new(cc, model, host, port, dump)))),
+            Box::new(move |cc| Ok(Box::new(js8_mapaware::app::SharedApp::new(cc, model, host, port, dump)))),
         );
         if let Err(e) = r {
             eprintln!("Couldn't open the map window: {e}");

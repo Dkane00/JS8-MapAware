@@ -139,6 +139,12 @@ details. Colors follow the system light/dark setting unless you pick one.
 | `+` / `-` | Zoom in / out |
 | `Esc` | Close the popup, clear Find |
 
+The message log, the forms, the station info and the Settings windows are
+separate desktop windows: drag them by the title bar anywhere, also off the
+map window or onto another screen. They stay above the map window, and until
+MapAware is closed they open again where you left them (the station info opens
+next to the station). The keys above work in them too.
+
 The **Settings** menu opens a small window for each group:
 
 - **Connection and User** — where to find JS8Call, and your callsign and

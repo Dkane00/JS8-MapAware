@@ -1312,6 +1312,7 @@ dependencies = [
  "earcutr",
  "eframe",
  "image",
+ "raw-window-handle",
  "rfd",
  "rusqlite",
  "rustls",

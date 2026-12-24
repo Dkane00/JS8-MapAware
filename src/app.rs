@@ -13,7 +13,9 @@ use crate::mcforms::{self, Catalog};
 use crate::stations::{self, Kind, Loc, McHeard, Qso, StationView};
 use crate::tiles::TileLayer;
 
+mod popout;
 mod tile_download;
+use popout::{PopOuts, PopSize};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Key, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2,
 };
@@ -569,6 +571,9 @@ pub struct MapApp {
     /// Frames left in which to maximize the window (it was maximized
     /// when last closed; window managers ignore the start-up hint).
     maximize_frames: u8,
+    pop_outs: PopOuts,
+    /// This same `MapApp`, for the pop-out windows to draw from.
+    shared: std::sync::Weak<Mutex<MapApp>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -583,10 +588,34 @@ enum Confirm {
 const CACHE_AGES: &[(i64, &str)] =
     &[(91, "3 months"), (182, "6 months"), (365, "1 year"), (548, "1 year 6 months"), (730, "2 years")];
 
+/// The program as eframe runs it. The pop-out windows are drawn on their
+/// own, apart from the map window, so they share the one `MapApp`.
+pub struct SharedApp(Arc<Mutex<MapApp>>);
+
+impl SharedApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, model: Arc<Mutex<Model>>, host: Option<String>, port: Option<u16>, dump: Option<PathBuf>) -> SharedApp {
+        let app = Arc::new(Mutex::new(MapApp::new(cc, model, host, port, dump)));
+        app.lock().unwrap().shared = Arc::downgrade(&app);
+        SharedApp(app)
+    }
+}
+
+impl eframe::App for SharedApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.0.lock().unwrap().logic(ctx);
+    }
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.0.lock().unwrap().ui(ui, frame);
+    }
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.0.lock().unwrap().on_exit();
+    }
+}
+
 impl MapApp {
     /// `host` / `port` come from --host / --port on the command line; when
     /// not given, the address saved in Settings → Connection and User is used.
-    pub fn new(cc: &eframe::CreationContext<'_>, model: Arc<Mutex<Model>>, host: Option<String>, port: Option<u16>, dump: Option<PathBuf>) -> MapApp {
+    fn new(cc: &eframe::CreationContext<'_>, model: Arc<Mutex<Model>>, host: Option<String>, port: Option<u16>, dump: Option<PathBuf>) -> MapApp {
         let loaded = Settings::load();
         let fit_pending = loaded.is_none();
         let mut s = loaded.unwrap_or_default();
@@ -671,6 +700,8 @@ impl MapApp {
             confirm: None,
             cache_age_days: 365,
             maximize_frames,
+            pop_outs: PopOuts::default(),
+            shared: std::sync::Weak::new(),
         }
     }
 
@@ -903,7 +934,9 @@ impl MapApp {
         if pressed(Key::Minus) {
             self.zoom_about(self.s.zoom - 1.0, center);
         }
-        if pressed(Key::Escape) {
+        if pressed(Key::Escape) && self.dl.drawing {
+            self.dl.drawing = false;
+        } else if pressed(Key::Escape) {
             self.selected = None;
             self.find.clear();
         }
@@ -1100,7 +1133,7 @@ impl MapApp {
     fn settings_window(
         &mut self,
         ctx: &egui::Context,
-        title: &str,
+        title: &'static str,
         flag: fn(&mut MapApp) -> &mut bool,
         pos: Pos2,
         body: fn(&mut MapApp, &mut egui::Ui),
@@ -1108,17 +1141,9 @@ impl MapApp {
         if !*flag(self) {
             return;
         }
-        let mut open = true;
-        egui::Window::new(title)
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_pos(pos)
-            .show(ctx, |ui| {
-                ui.set_width(440.0);
-                body(self, ui);
-            });
-        if !open {
+        // The Groups color picker needs room below its button.
+        let min_height = if title == "Groups" { 420.0 } else { 120.0 };
+        if !self.pop_out(ctx, title, title, pos, false, PopSize::Fit { width: 440.0, min_height }, body) {
             *flag(self) = false;
         }
     }
@@ -2053,148 +2078,147 @@ impl MapApp {
         let Some(call) = self.selected.clone() else { return };
         // A station that drops out of the time window keeps its selection,
         // so its popup comes back if it is heard again.
+        if !self.stations.iter().any(|p| p.st.call == call) {
+            return;
+        }
+        if !self.pop_out(ctx, "station_popup", &call, self.popup_pos, true, PopSize::Fit { width: 340.0, min_height: 120.0 }, Self::popup_section) {
+            self.selected = None;
+        }
+    }
+
+    fn popup_section(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let Some(call) = self.selected.clone() else { return };
         let Some(p) = self.stations.iter().find(|p| p.st.call == call) else { return };
         let st = p.st.clone();
         let dark = ctx.theme() == egui::Theme::Dark;
         let now = now_ms();
         let history = self.history(&call);
-        let mut open = true;
         let mut open_form: Option<McHeard> = None;
         let mut open_jump: Option<String> = None;
         let mut open_log = false;
-        egui::Window::new(RichText::new(&call).strong().monospace().size(16.0))
-            .id(egui::Id::new("station_popup"))
-            .open(&mut open)
-            .current_pos(self.popup_pos)
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(kind_name(st.kind)).color(kind_color(st.kind, dark)).strong());
-                    if st.via_hb {
-                        ui.label(RichText::new("· via heartbeat").color(if dark { HB_GOLD } else { Color32::from_rgb(0xb0, 0x80, 0x00) }));
-                    }
-                });
-                if let Some(sr) = &st.statrep {
-                    let mut text = format!("StatRep received {} ({})", utc(sr.ts), age(now - sr.ts));
-                    if sr.count > 1 {
-                        text += &format!(" — {} in the last 7 days", sr.count);
-                    }
-                    if let Some(v) = &sr.via {
-                        text += &format!("\nforwarded by {v}");
-                    }
-                    ui.label(RichText::new(text).color(STATREP_RED).strong()).on_hover_text("Open CommStat to read it.");
-                    let (line, tip) = statrep_grid_line(sr, &st.places);
-                    ui.label(RichText::new(line).small()).on_hover_text(tip);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(kind_name(st.kind)).color(kind_color(st.kind, dark)).strong());
+            if st.via_hb {
+                ui.label(RichText::new("· via heartbeat").color(if dark { HB_GOLD } else { Color32::from_rgb(0xb0, 0x80, 0x00) }));
+            }
+        });
+        if let Some(sr) = &st.statrep {
+            let mut text = format!("StatRep received {} ({})", utc(sr.ts), age(now - sr.ts));
+            if sr.count > 1 {
+                text += &format!(" — {} in the last 7 days", sr.count);
+            }
+            if let Some(v) = &sr.via {
+                text += &format!("\nforwarded by {v}");
+            }
+            ui.label(RichText::new(text).color(STATREP_RED).strong()).on_hover_text("Open CommStat to read it.");
+            let (line, tip) = statrep_grid_line(sr, &st.places);
+            ui.label(RichText::new(line).small()).on_hover_text(tip);
+        }
+        let mut jump: Option<String> = None;
+        for q in self.qsos.iter().filter(|q| q.a == st.call || q.b == st.call) {
+            let other = if q.a == st.call { &q.b } else { &q.a };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Working").color(QSO_TEAL).strong());
+                if ui.link(RichText::new(other).monospace().strong()).on_hover_text("Show that station").clicked() {
+                    jump = Some(other.clone());
                 }
-                let mut jump: Option<String> = None;
-                for q in self.qsos.iter().filter(|q| q.a == st.call || q.b == st.call) {
-                    let other = if q.a == st.call { &q.b } else { &q.a };
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Working").color(QSO_TEAL).strong());
-                        if ui.link(RichText::new(other).monospace().strong()).on_hover_text("Show that station").clicked() {
-                            jump = Some(other.clone());
-                        }
-                        ui.label(RichText::new(format!("{} message{}, last {}", q.messages, if q.messages == 1 { "" } else { "s" }, utc(q.last_ts))).small());
-                    });
-                }
-                if let Some(c) = jump {
-                    open_jump = Some(c);
-                }
-                for f in st.mcforms.iter().take(5) {
-                    ui.horizontal(|ui| {
-                        let title = self.forms.get(&f.msg.form_id).map(|x| x.title.clone()).unwrap_or_else(|| "unknown form".into());
-                        ui.label(RichText::new(format!("MCForm {} {}", f.msg.form_id, title)).color(mcf_color(&f.msg.form_id)).strong());
-                        ui.label(RichText::new(utc(f.ts)).small());
-                        if ui.link("Open form").clicked() {
-                            open_form = Some(f.clone());
-                        }
-                    });
-                }
-                egui::Grid::new("station_grid").num_columns(2).spacing([12.0, 3.0]).show(ui, |ui| {
-                    ui.label("Location");
-                    let day = |ts: i64| chrono::DateTime::from_timestamp_millis(ts).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default();
-                    match st.loc {
-                        Loc::Js8Call => ui.label(format!("{} (from JS8Call)", st.grid)),
-                        Loc::StatRep => ui.label(format!("{} (from their StatRep, {})", st.grid, day(st.loc_ts))),
-                        Loc::Text => ui.label(format!("{} (in their message)", st.grid)),
-                        Loc::Cache => ui.label(format!("{} (remembered, heard {})", st.grid, day(st.loc_ts))),
-                        Loc::Fcc | Loc::Ised => ui.label(format!(
-                            "≈ {} — {} licence address\n{}",
-                            st.grid,
-                            if st.loc == Loc::Fcc { "FCC" } else { "Canadian" },
-                            st.place
-                        )),
-                        Loc::None => ui.label("unknown — not on map"),
-                    };
-                    ui.end_row();
-                    let others: Vec<String> = st
-                        .places
-                        .iter()
-                        .filter(|p| !(p.grid.starts_with(&st.grid) || (!st.grid.is_empty() && st.grid.starts_with(&p.grid))) || !st.loc.from_station())
-                        .map(|p| {
-                            let how = match (p.js8, p.statrep) {
-                                (true, true) => "JS8Call + StatRep",
-                                (true, false) => "JS8Call",
-                                _ => "StatRep",
-                            };
-                            format!("{} ({how}, last {})", p.grid, day(p.last))
-                        })
-                        .collect();
-                    if !others.is_empty() {
-                        ui.label("Also heard from");
-                        ui.label(others.join("\n")).on_hover_text("Other places this station has been heard from (its JS8Call grid or a StatRep), kept like the remembered grids.");
-                        ui.end_row();
-                    }
-                    ui.label("I hear them");
-                    ui.label(RichText::new(format!("{:+.0} dB", st.snr_rx)).strong());
-                    ui.end_row();
-                    ui.label("They hear me");
-                    ui.label(match st.snr_tx {
-                        Some(v) => RichText::new(format!("{v:+} dB")).strong(),
-                        None if st.kind == Kind::Mutual => RichText::new("yes (no SNR given)"),
-                        None => RichText::new("not reported"),
-                    });
-                    ui.end_row();
-                    if let (Some(me), Some(them)) = (self.my_latlon, st.latlon) {
-                        let (km, brg) = geo::distance_bearing(me, them);
-                        ui.label("Distance");
-                        ui.label(format!("{:.0} km / {:.0} mi, {:.0}° {}", km, km * 0.621_371, brg, geo::compass(brg)));
-                        ui.end_row();
-                    }
-                    if st.dial > 0.0 || st.offset > 0.0 {
-                        ui.label("Frequency");
-                        ui.label(format!("{:.3} MHz  +{:.0} Hz", st.dial / 1e6, st.offset));
-                        ui.end_row();
-                    }
-                    ui.label("Speed");
-                    ui.label(speed_name(st.speed));
-                    ui.end_row();
-                    ui.label("Last heard");
-                    ui.label(format!("{}  ({})", utc(st.last_seen), age(now - st.last_seen)));
-                    ui.end_row();
-                    ui.label("First heard");
-                    ui.label(utc(st.first_seen));
-                    ui.end_row();
-                    ui.label("Decodes");
-                    ui.label(st.decodes.to_string());
-                    ui.end_row();
-                });
-                if !history.is_empty() {
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Recent").small().strong());
-                        if ui.small_button("Message log").on_hover_text("Every message sent by or to this station").clicked() {
-                            open_log = true;
-                        }
-                    });
-                    for (ts, text) in history {
-                        ui.label(RichText::new(format!("{}  {}", chrono::DateTime::from_timestamp_millis(ts).map(|t| t.format("%H:%MZ").to_string()).unwrap_or_default(), text)).monospace().small());
-                    }
+                ui.label(RichText::new(format!("{} message{}, last {}", q.messages, if q.messages == 1 { "" } else { "s" }, utc(q.last_ts))).small());
+            });
+        }
+        if let Some(c) = jump {
+            open_jump = Some(c);
+        }
+        for f in st.mcforms.iter().take(5) {
+            ui.horizontal(|ui| {
+                let title = self.forms.get(&f.msg.form_id).map(|x| x.title.clone()).unwrap_or_else(|| "unknown form".into());
+                ui.label(RichText::new(format!("MCForm {} {}", f.msg.form_id, title)).color(mcf_color(&f.msg.form_id)).strong());
+                ui.label(RichText::new(utc(f.ts)).small());
+                if ui.link("Open form").clicked() {
+                    open_form = Some(f.clone());
                 }
             });
-        if !open {
-            self.selected = None;
+        }
+        egui::Grid::new("station_grid").num_columns(2).spacing([12.0, 3.0]).show(ui, |ui| {
+            ui.label("Location");
+            let day = |ts: i64| chrono::DateTime::from_timestamp_millis(ts).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default();
+            match st.loc {
+                Loc::Js8Call => ui.label(format!("{} (from JS8Call)", st.grid)),
+                Loc::StatRep => ui.label(format!("{} (from their StatRep, {})", st.grid, day(st.loc_ts))),
+                Loc::Text => ui.label(format!("{} (in their message)", st.grid)),
+                Loc::Cache => ui.label(format!("{} (remembered, heard {})", st.grid, day(st.loc_ts))),
+                Loc::Fcc | Loc::Ised => ui.label(format!(
+                    "≈ {} — {} licence address\n{}",
+                    st.grid,
+                    if st.loc == Loc::Fcc { "FCC" } else { "Canadian" },
+                    st.place
+                )),
+                Loc::None => ui.label("unknown — not on map"),
+            };
+            ui.end_row();
+            let others: Vec<String> = st
+                .places
+                .iter()
+                .filter(|p| !(p.grid.starts_with(&st.grid) || (!st.grid.is_empty() && st.grid.starts_with(&p.grid))) || !st.loc.from_station())
+                .map(|p| {
+                    let how = match (p.js8, p.statrep) {
+                        (true, true) => "JS8Call + StatRep",
+                        (true, false) => "JS8Call",
+                        _ => "StatRep",
+                    };
+                    format!("{} ({how}, last {})", p.grid, day(p.last))
+                })
+                .collect();
+            if !others.is_empty() {
+                ui.label("Also heard from");
+                ui.label(others.join("\n")).on_hover_text("Other places this station has been heard from (its JS8Call grid or a StatRep), kept like the remembered grids.");
+                ui.end_row();
+            }
+            ui.label("I hear them");
+            ui.label(RichText::new(format!("{:+.0} dB", st.snr_rx)).strong());
+            ui.end_row();
+            ui.label("They hear me");
+            ui.label(match st.snr_tx {
+                Some(v) => RichText::new(format!("{v:+} dB")).strong(),
+                None if st.kind == Kind::Mutual => RichText::new("yes (no SNR given)"),
+                None => RichText::new("not reported"),
+            });
+            ui.end_row();
+            if let (Some(me), Some(them)) = (self.my_latlon, st.latlon) {
+                let (km, brg) = geo::distance_bearing(me, them);
+                ui.label("Distance");
+                ui.label(format!("{:.0} km / {:.0} mi, {:.0}° {}", km, km * 0.621_371, brg, geo::compass(brg)));
+                ui.end_row();
+            }
+            if st.dial > 0.0 || st.offset > 0.0 {
+                ui.label("Frequency");
+                ui.label(format!("{:.3} MHz  +{:.0} Hz", st.dial / 1e6, st.offset));
+                ui.end_row();
+            }
+            ui.label("Speed");
+            ui.label(speed_name(st.speed));
+            ui.end_row();
+            ui.label("Last heard");
+            ui.label(format!("{}  ({})", utc(st.last_seen), age(now - st.last_seen)));
+            ui.end_row();
+            ui.label("First heard");
+            ui.label(utc(st.first_seen));
+            ui.end_row();
+            ui.label("Decodes");
+            ui.label(st.decodes.to_string());
+            ui.end_row();
+        });
+        if !history.is_empty() {
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Recent").small().strong());
+                if ui.small_button("Message log").on_hover_text("Every message sent by or to this station").clicked() {
+                    open_log = true;
+                }
+            });
+            for (ts, text) in &history {
+                ui.label(RichText::new(format!("{}  {}", chrono::DateTime::from_timestamp_millis(*ts).map(|t| t.format("%H:%MZ").to_string()).unwrap_or_default(), text)).monospace().small());
+            }
         }
         if let Some(f) = open_form {
             self.form_view = Some((call.clone(), f));
@@ -2217,6 +2241,13 @@ impl MapApp {
         if !self.win_log {
             return;
         }
+        let near = self.map_rect.left_bottom() + Vec2::new(20.0, -460.0);
+        if !self.pop_out(ctx, "message_log", "Message Log", near, false, PopSize::Free(Vec2::new(960.0, 420.0)), Self::log_section) {
+            self.win_log = false;
+        }
+    }
+
+    fn log_section(&mut self, ui: &mut egui::Ui) {
         {
             let m = self.model.lock().unwrap();
             if m.generation != self.log_gen {
@@ -2224,7 +2255,7 @@ impl MapApp {
                 self.log_gen = m.generation;
             }
         }
-        let dark = ctx.global_style().visuals.dark_mode;
+        let dark = ui.visuals().dark_mode;
         let now = now_ms();
         let cutoff = now - self.log_hours * 3_600_000;
         let find = self.log_find.trim().to_ascii_uppercase();
@@ -2242,122 +2273,107 @@ impl MapApp {
         let total = shown_base.len();
         let kind = self.log_kind;
         let rows: Vec<msglog::LogMsg> = shown_base.into_iter().filter(|l| kind.is_none_or(|k| l.kind == k)).cloned().collect();
-        let mut open = true;
         let mut jump: Option<String> = None;
         let mut form: Option<(String, McHeard)> = None;
-        let max_h = (self.map_rect.height() - 40.0).max(240.0);
-        egui::Window::new(RichText::new("Message Log").strong())
-            .id(egui::Id::new("message_log"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_pos(self.map_rect.left_bottom() + Vec2::new(20.0, -460.0))
-            .default_size([960.0, 420.0])
-            .max_height(max_h)
-            .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if ui.selectable_label(self.log_kind.is_none(), format!("All {total}")).clicked() {
-                        self.log_kind = None;
+        ui.horizontal_wrapped(|ui| {
+            if ui.selectable_label(self.log_kind.is_none(), format!("All {total}")).clicked() {
+                self.log_kind = None;
+            }
+            for (k, n) in &counts {
+                let sel = self.log_kind == Some(*k);
+                let txt = RichText::new(format!("{} {n}", k.name())).color(log_kind_color(*k, dark));
+                if ui.selectable_label(sel, txt).on_hover_text(k.help()).clicked() {
+                    self.log_kind = if sel { None } else { Some(*k) };
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Find");
+            ui.add(egui::TextEdit::singleline(&mut self.log_find).hint_text("callsign or words").desired_width(160.0));
+            if !self.log_find.is_empty() && ui.small_button("Clear").clicked() {
+                self.log_find.clear();
+            }
+            ui.separator();
+            egui::ComboBox::from_id_salt("log_hours")
+                .selected_text(log_hours_name(self.log_hours))
+                .show_ui(ui, |ui| {
+                    for h in [1, 2, 6, 12, 24, 48, 168] {
+                        ui.selectable_value(&mut self.log_hours, h, log_hours_name(h));
                     }
-                    for (k, n) in &counts {
-                        let sel = self.log_kind == Some(*k);
-                        let txt = RichText::new(format!("{} {n}", k.name())).color(log_kind_color(*k, dark));
-                        if ui.selectable_label(sel, txt).on_hover_text(k.help()).clicked() {
-                            self.log_kind = if sel { None } else { Some(*k) };
+                });
+            ui.checkbox(&mut self.log_band, "This band only")
+                .on_hover_text("Only messages on the band JS8Call is tuned to");
+        });
+        ui.separator();
+        let w = [92.0, 92.0, 34.0, 84.0, 84.0, 62.0];
+        let head = |ui: &mut egui::Ui, t: &str, w: f32| {
+            ui.add_sized([w, 16.0], egui::Label::new(RichText::new(t).small().strong()).halign(egui::Align::Min));
+        };
+        ui.horizontal(|ui| {
+            for (t, w) in ["Time (UTC)", "Freq", "SNR", "From", "To", "Type"].iter().zip(w) {
+                head(ui, t, w);
+            }
+            head(ui, "Message", 200.0);
+        });
+        if rows.is_empty() {
+            ui.label(RichText::new("No messages heard in this time.").weak());
+            return;
+        }
+        let today = chrono::Utc::now().format("%m-%d").to_string();
+        let row_h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
+        egui::ScrollArea::both().auto_shrink([false, false]).show_rows(ui, row_h, rows.len(), |ui, range| {
+            for l in &rows[range] {
+                ui.horizontal(|ui| {
+                    let t = chrono::DateTime::from_timestamp_millis(l.ts);
+                    let day = t.map(|t| t.format("%m-%d").to_string()).unwrap_or_default();
+                    let hm = t.map(|t| t.format("%H:%M:%S").to_string()).unwrap_or_default();
+                    let when = if day == today { hm } else { format!("{day} {}", &hm[..5.min(hm.len())]) };
+                    ui.add_sized([w[0], row_h], egui::Label::new(RichText::new(when).monospace()).halign(egui::Align::Min))
+                        .on_hover_text(utc(l.ts));
+                    let freq = if l.dial > 0.0 { format!("{:.3} +{:.0}", l.dial / 1e6, l.offset) } else { String::new() };
+                    ui.add_sized([w[1], row_h], egui::Label::new(RichText::new(freq).monospace().small()).halign(egui::Align::Min));
+                    ui.add_sized([w[2], row_h], egui::Label::new(RichText::new(format!("{:+.0}", l.snr)).monospace().small()).halign(egui::Align::Min));
+                    for (call, wd) in [(&l.from, w[3]), (&l.to, w[4])] {
+                        if looks_like_call(call) {
+                            let mut txt = RichText::new(call.as_str()).monospace();
+                            if l.sent && call == &l.from {
+                                txt = txt.color(MY_COLOR);
+                            }
+                            if ui.add_sized([wd, row_h], egui::Link::new(txt)).on_hover_text(format!("Show {call} on the map")).clicked() {
+                                jump = Some(call.clone());
+                            }
+                        } else {
+                            ui.add_sized([wd, row_h], egui::Label::new(RichText::new(call.as_str()).monospace()).halign(egui::Align::Min));
+                        }
+                    }
+                    let color = match l.kind {
+                        msglog::Kind::McForm => mcforms::parse_message(&l.body()).map(|f| mcf_color(&f.form_id)).unwrap_or(log_kind_color(l.kind, dark)),
+                        k => log_kind_color(k, dark),
+                    };
+                    ui.add_sized([w[5], row_h], egui::Label::new(RichText::new(l.kind.name()).color(color).strong()).halign(egui::Align::Min));
+                    match l.kind {
+                        // The report itself is CommStat's job.
+                        msglog::Kind::StatRep => {
+                            ui.label(RichText::new("StatRep — read it in CommStat").italics().weak());
+                        }
+                        msglog::Kind::McForm => {
+                            if let Some(msg) = mcforms::parse_message(&l.body()) {
+                                if ui.small_button("Open").on_hover_text("Read the form").clicked() {
+                                    form = Some((l.from.clone(), McHeard { ts: l.ts, msg: msg.clone(), text: l.body() }));
+                                }
+                                let title = self.forms.get(&msg.form_id).map(|f| f.title.clone()).unwrap_or_default();
+                                ui.label(format!("{} {title}", msg.form_id));
+                            }
+                        }
+                        _ => {
+                            let text = if l.text.is_empty() { "…".to_string() } else { l.text.clone() };
+                            let text = if l.sent { format!("{text}   (sent by you)") } else { text };
+                            ui.add(egui::Label::new(RichText::new(text).monospace()).truncate()).on_hover_text(l.body());
                         }
                     }
                 });
-                ui.horizontal(|ui| {
-                    ui.label("Find");
-                    ui.add(egui::TextEdit::singleline(&mut self.log_find).hint_text("callsign or words").desired_width(160.0));
-                    if !self.log_find.is_empty() && ui.small_button("Clear").clicked() {
-                        self.log_find.clear();
-                    }
-                    ui.separator();
-                    egui::ComboBox::from_id_salt("log_hours")
-                        .selected_text(log_hours_name(self.log_hours))
-                        .show_ui(ui, |ui| {
-                            for h in [1, 2, 6, 12, 24, 48, 168] {
-                                ui.selectable_value(&mut self.log_hours, h, log_hours_name(h));
-                            }
-                        });
-                    ui.checkbox(&mut self.log_band, "This band only")
-                        .on_hover_text("Only messages on the band JS8Call is tuned to");
-                });
-                ui.separator();
-                let w = [92.0, 92.0, 34.0, 84.0, 84.0, 62.0];
-                let head = |ui: &mut egui::Ui, t: &str, w: f32| {
-                    ui.add_sized([w, 16.0], egui::Label::new(RichText::new(t).small().strong()).halign(egui::Align::Min));
-                };
-                ui.horizontal(|ui| {
-                    for (t, w) in ["Time (UTC)", "Freq", "SNR", "From", "To", "Type"].iter().zip(w) {
-                        head(ui, t, w);
-                    }
-                    head(ui, "Message", 200.0);
-                });
-                if rows.is_empty() {
-                    ui.label(RichText::new("No messages heard in this time.").weak());
-                    return;
-                }
-                let today = chrono::Utc::now().format("%m-%d").to_string();
-                let row_h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
-                egui::ScrollArea::both().auto_shrink([false, false]).show_rows(ui, row_h, rows.len(), |ui, range| {
-                    for l in &rows[range] {
-                        ui.horizontal(|ui| {
-                            let t = chrono::DateTime::from_timestamp_millis(l.ts);
-                            let day = t.map(|t| t.format("%m-%d").to_string()).unwrap_or_default();
-                            let hm = t.map(|t| t.format("%H:%M:%S").to_string()).unwrap_or_default();
-                            let when = if day == today { hm } else { format!("{day} {}", &hm[..5.min(hm.len())]) };
-                            ui.add_sized([w[0], row_h], egui::Label::new(RichText::new(when).monospace()).halign(egui::Align::Min))
-                                .on_hover_text(utc(l.ts));
-                            let freq = if l.dial > 0.0 { format!("{:.3} +{:.0}", l.dial / 1e6, l.offset) } else { String::new() };
-                            ui.add_sized([w[1], row_h], egui::Label::new(RichText::new(freq).monospace().small()).halign(egui::Align::Min));
-                            ui.add_sized([w[2], row_h], egui::Label::new(RichText::new(format!("{:+.0}", l.snr)).monospace().small()).halign(egui::Align::Min));
-                            for (call, wd) in [(&l.from, w[3]), (&l.to, w[4])] {
-                                if looks_like_call(call) {
-                                    let mut txt = RichText::new(call.as_str()).monospace();
-                                    if l.sent && call == &l.from {
-                                        txt = txt.color(MY_COLOR);
-                                    }
-                                    if ui.add_sized([wd, row_h], egui::Link::new(txt)).on_hover_text(format!("Show {call} on the map")).clicked() {
-                                        jump = Some(call.clone());
-                                    }
-                                } else {
-                                    ui.add_sized([wd, row_h], egui::Label::new(RichText::new(call.as_str()).monospace()).halign(egui::Align::Min));
-                                }
-                            }
-                            let color = match l.kind {
-                                msglog::Kind::McForm => mcforms::parse_message(&l.body()).map(|f| mcf_color(&f.form_id)).unwrap_or(log_kind_color(l.kind, dark)),
-                                k => log_kind_color(k, dark),
-                            };
-                            ui.add_sized([w[5], row_h], egui::Label::new(RichText::new(l.kind.name()).color(color).strong()).halign(egui::Align::Min));
-                            match l.kind {
-                                // The report itself is CommStat's job.
-                                msglog::Kind::StatRep => {
-                                    ui.label(RichText::new("StatRep — read it in CommStat").italics().weak());
-                                }
-                                msglog::Kind::McForm => {
-                                    if let Some(msg) = mcforms::parse_message(&l.body()) {
-                                        if ui.small_button("Open").on_hover_text("Read the form").clicked() {
-                                            form = Some((l.from.clone(), McHeard { ts: l.ts, msg: msg.clone(), text: l.body() }));
-                                        }
-                                        let title = self.forms.get(&msg.form_id).map(|f| f.title.clone()).unwrap_or_default();
-                                        ui.label(format!("{} {title}", msg.form_id));
-                                    }
-                                }
-                                _ => {
-                                    let text = if l.text.is_empty() { "…".to_string() } else { l.text.clone() };
-                                    let text = if l.sent { format!("{text}   (sent by you)") } else { text };
-                                    ui.add(egui::Label::new(RichText::new(text).monospace()).truncate()).on_hover_text(l.body());
-                                }
-                            }
-                        });
-                    }
-                });
-            });
-        if !open {
-            self.win_log = false;
-        }
+            }
+        });
         if let Some(c) = jump {
             self.center_on(&c);
             let at = self.map_rect.center();
@@ -2468,103 +2484,101 @@ impl MapApp {
     fn form_window(&mut self, ctx: &egui::Context) {
         let Some((call, f)) = self.form_view.clone() else { return };
         let form = self.forms.get(&f.msg.form_id).cloned();
-        let folder = self.forms.folder.clone();
         let title = form.as_ref().map(|x| x.title.clone()).unwrap_or_else(|| "Unknown form".into());
-        let mut open = true;
-        let max_h = (self.map_rect.height() - 80.0).max(200.0);
-        egui::Window::new(RichText::new(format!("{call} — {} {title}", f.msg.form_id)).strong())
-            .id(egui::Id::new("mcform_window"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(460.0)
-            .default_pos(Pos2::new(self.map_rect.left() + 60.0, self.map_rect.top() + 20.0))
-            .show(ctx, |ui| {
-                egui::Grid::new("mcf_head").num_columns(2).spacing([12.0, 3.0]).show(ui, |ui| {
-                    ui.label("From");
-                    ui.label(RichText::new(&call).strong().monospace());
-                    ui.end_row();
-                    ui.label("Heard");
-                    ui.label(format!("{}  ({})", utc(f.ts), age(now_ms() - f.ts)));
-                    ui.end_row();
-                    if let Some(t) = mcforms::datecode_ms(&f.msg.datecode, f.ts) {
-                        // The sender's own clock time (not UTC), so time zones can
-                        // move it up to about 14 hours either way from "Heard".
-                        ui.label("Filled in");
-                        let days = (f.ts - t - 14 * 3_600_000) / 86_400_000;
-                        let note = if days >= 1 { format!("  — {days} day{} before it was heard", if days == 1 { "" } else { "s" }) } else { String::new() };
-                        let wall = chrono::DateTime::from_timestamp_millis(t).map(|d| d.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default();
-                        ui.label(format!("{wall} (sender's clock){note}"))
-                            .on_hover_text("MCForms carry the time on the sender's own clock, not UTC");
-                        ui.end_row();
-                    }
-                });
-                ui.separator();
-                egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
-                    match &form {
-                        Some(form) => {
-                            let d = mcforms::decode(form, &f.msg);
-                            let filled: Vec<_> = d.fields.iter().filter(|x| !x.2.is_empty()).collect();
-                            if !filled.is_empty() {
-                                egui::Grid::new("mcf_fields").num_columns(2).spacing([12.0, 3.0]).show(ui, |ui| {
-                                    for (code, label, value) in filled {
-                                        let name = if label.is_empty() { code.clone() } else { label.clone() };
-                                        ui.label(RichText::new(name).weak());
-                                        ui.label(RichText::new(value).strong());
-                                        ui.end_row();
-                                    }
-                                });
-                                ui.add_space(6.0);
-                            }
-                            let mut section = String::new();
-                            for (sec, q, code, a, ok) in &d.answers {
-                                if !sec.is_empty() && *sec != section {
-                                    section = sec.clone();
-                                    ui.add_space(4.0);
-                                    ui.label(RichText::new(sec).strong().size(15.0));
-                                }
-                                ui.label(RichText::new(q).weak());
-                                let text = RichText::new(format!("{code}  {a}"));
-                                ui.label(if *ok { text.strong() } else { text.color(STATREP_RED) });
-                                ui.add_space(2.0);
-                            }
-                            for p in &d.problems {
-                                ui.label(RichText::new(format!("⚠ {p}")).color(STATREP_RED));
-                            }
-                        }
-                        None => {
-                            ui.label(format!("MapAware doesn't have the form file for {}. Put it in the forms folder to read this form.", f.msg.form_id));
-                            if !f.msg.answers.is_empty() {
-                                ui.label(format!("Answer codes: {}", f.msg.answers));
-                            }
-                            for (code, value) in &f.msg.fields {
-                                ui.label(format!("{code}: {value}"));
-                            }
-                        }
-                    }
-                    if !f.msg.comment.is_empty() {
-                        ui.add_space(4.0);
-                        ui.label(RichText::new("Comment").weak());
-                        ui.label(RichText::new(&f.msg.comment).strong());
-                    }
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(format!("As heard: {}", f.text.trim_end_matches('♢').trim())).small().weak().monospace());
-                });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.small_button("Station info").clicked() {
-                        let at = self.map_rect.center();
-                        self.select(&call, at);
-                    }
-                    if ui.small_button("Open forms folder").on_hover_text(format!("Add or update a form by putting its .txt file in\n{}\n(read when MapAware starts)", home_short(&folder))).clicked() {
-                        let _ = std::fs::create_dir_all(&folder);
-                        open_folder(&folder);
-                    }
-                });
-            });
-        if !open {
+        let near = self.map_rect.left_top() + Vec2::new(60.0, 20.0);
+        let title = format!("{call} — {} {title}", f.msg.form_id);
+        if !self.pop_out(ctx, "mcform_window", &title, near, false, PopSize::Free(Vec2::new(480.0, 560.0)), Self::form_section) {
             self.form_view = None;
         }
+    }
+
+    fn form_section(&mut self, ui: &mut egui::Ui) {
+        let Some((call, f)) = self.form_view.clone() else { return };
+        let form = self.forms.get(&f.msg.form_id).cloned();
+        let folder = self.forms.folder.clone();
+        egui::Grid::new("mcf_head").num_columns(2).spacing([12.0, 3.0]).show(ui, |ui| {
+            ui.label("From");
+            ui.label(RichText::new(&call).strong().monospace());
+            ui.end_row();
+            ui.label("Heard");
+            ui.label(format!("{}  ({})", utc(f.ts), age(now_ms() - f.ts)));
+            ui.end_row();
+            if let Some(t) = mcforms::datecode_ms(&f.msg.datecode, f.ts) {
+                // The sender's own clock time (not UTC), so time zones can
+                // move it up to about 14 hours either way from "Heard".
+                ui.label("Filled in");
+                let days = (f.ts - t - 14 * 3_600_000) / 86_400_000;
+                let note = if days >= 1 { format!("  — {days} day{} before it was heard", if days == 1 { "" } else { "s" }) } else { String::new() };
+                let wall = chrono::DateTime::from_timestamp_millis(t).map(|d| d.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default();
+                ui.label(format!("{wall} (sender's clock){note}"))
+                    .on_hover_text("MCForms carry the time on the sender's own clock, not UTC");
+                ui.end_row();
+            }
+        });
+        ui.separator();
+        // Leave room for the buttons under it.
+        let max_h = (ui.available_height() - 40.0).max(60.0);
+        egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, false]).show(ui, |ui| {
+            match &form {
+                Some(form) => {
+                    let d = mcforms::decode(form, &f.msg);
+                    let filled: Vec<_> = d.fields.iter().filter(|x| !x.2.is_empty()).collect();
+                    if !filled.is_empty() {
+                        egui::Grid::new("mcf_fields").num_columns(2).spacing([12.0, 3.0]).show(ui, |ui| {
+                            for (code, label, value) in filled {
+                                let name = if label.is_empty() { code.clone() } else { label.clone() };
+                                ui.label(RichText::new(name).weak());
+                                ui.label(RichText::new(value).strong());
+                                ui.end_row();
+                            }
+                        });
+                        ui.add_space(6.0);
+                    }
+                    let mut section = String::new();
+                    for (sec, q, code, a, ok) in &d.answers {
+                        if !sec.is_empty() && *sec != section {
+                            section = sec.clone();
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(sec).strong().size(15.0));
+                        }
+                        ui.label(RichText::new(q).weak());
+                        let text = RichText::new(format!("{code}  {a}"));
+                        ui.label(if *ok { text.strong() } else { text.color(STATREP_RED) });
+                        ui.add_space(2.0);
+                    }
+                    for p in &d.problems {
+                        ui.label(RichText::new(format!("⚠ {p}")).color(STATREP_RED));
+                    }
+                }
+                None => {
+                    ui.label(format!("MapAware doesn't have the form file for {}. Put it in the forms folder to read this form.", f.msg.form_id));
+                    if !f.msg.answers.is_empty() {
+                        ui.label(format!("Answer codes: {}", f.msg.answers));
+                    }
+                    for (code, value) in &f.msg.fields {
+                        ui.label(format!("{code}: {value}"));
+                    }
+                }
+            }
+            if !f.msg.comment.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new("Comment").weak());
+                ui.label(RichText::new(&f.msg.comment).strong());
+            }
+            ui.add_space(6.0);
+            ui.label(RichText::new(format!("As heard: {}", f.text.trim_end_matches('♢').trim())).small().weak().monospace());
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.small_button("Station info").clicked() {
+                let at = self.map_rect.center();
+                self.select(&call, at);
+            }
+            if ui.small_button("Open forms folder").on_hover_text(format!("Add or update a form by putting its .txt file in\n{}\n(read when MapAware starts)", home_short(&folder))).clicked() {
+                let _ = std::fs::create_dir_all(&folder);
+                open_folder(&folder);
+            }
+        });
     }
 
     /// Up to 8 recent lines sent by or to a station, newest first.
@@ -2630,8 +2644,8 @@ fn jitter(call: &str, lat: f64, lon: f64) -> (f64, f64) {
     (lat + b * 0.8, lon + a * 1.6)
 }
 
-impl eframe::App for MapApp {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl MapApp {
+    fn logic(&mut self, ctx: &egui::Context) {
         let finished = matches!(*self.lic_state.lock().unwrap(), UpdateState::Done(_));
         if finished {
             let msg = std::mem::replace(&mut *self.lic_state.lock().unwrap(), UpdateState::Idle);
@@ -2650,9 +2664,9 @@ impl eframe::App for MapApp {
         ctx.request_repaint_after(REBUILD_EVERY);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let frame = egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(12, 8));
-        egui::Panel::top("top").frame(frame).show(ui, |ui| self.top_bar(ui));
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
+        let bar = egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(12, 8));
+        egui::Panel::top("top").frame(bar).show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("bottom").show(ui, |ui| self.bottom_bar(ui));
         egui::CentralPanel::no_frame().show(ui, |ui| self.draw_map(ui));
         let ctx = ui.ctx().clone();
@@ -2660,9 +2674,10 @@ impl eframe::App for MapApp {
         self.form_window(&ctx);
         self.log_window(&ctx);
         self.settings_windows(&ctx);
+        self.pop_outs.end_frame(&ctx, frame, self.win_dl);
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self) {
         self.client.stop();
         if let Some(d) = &self.dl.running {
             d.cancel();

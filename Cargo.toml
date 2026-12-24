@@ -13,6 +13,7 @@ dirs = "7.0.0"
 earcutr = "0.5.0"
 eframe = { version = "0.35.0", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+raw-window-handle = "0.6"
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
@@ -21,10 +22,11 @@ serde_json = "1.0.157"
 ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
-# Listing the attached screens (src/screens.rs); both already come with eframe.
+# Listing the attached screens (src/screens.rs) and keeping the pop-out
+# windows above the map window (src/owner.rs); both already come with eframe.
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 x11rb = { version = "0.13", features = ["randr"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
