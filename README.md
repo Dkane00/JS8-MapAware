@@ -118,7 +118,7 @@ is connected.
 
 ## User manual
 
-[docs/JS8-MapAware-User-Manual.pdf](docs/JS8-MapAware-User-Manual.pdf) (21 pages,
+[docs/JS8-MapAware-User-Manual.pdf](docs/JS8-MapAware-User-Manual.pdf) (23 pages,
 with screenshots).
 
 ## Using the map
@@ -267,6 +267,9 @@ itself: run `cargo build` before trying a change.
 
 ## Version history
 
+- **0.1.5** (2026-12-24) — the message log, forms, station info and Settings
+  windows are separate desktop windows: they can be moved off the map window
+  or onto another screen. User manual updated.
 - **0.1.4** (2026-12-22) — an MCForm's fill-in time is shown as the
   sender's own clock time ("sender's clock"), not UTC: the `#MDHm` code is
   the sender's local time. User manual updated.
