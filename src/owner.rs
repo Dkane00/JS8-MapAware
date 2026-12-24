@@ -61,17 +61,25 @@ mod imp {
     use raw_window_handle::RawWindowHandle;
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GWLP_HWNDPARENT, IsWindowVisible, SetWindowLongPtrW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GWLP_HWNDPARENT, GetClassNameW, IsWindowVisible, SetWindowLongPtrW};
 
     struct Found {
         main: HWND,
+        class: Vec<u16>,
         tied: usize,
+    }
+
+    fn class(w: HWND) -> Vec<u16> {
+        let mut name = [0u16; 256];
+        let n = unsafe { GetClassNameW(w, name.as_mut_ptr(), name.len() as i32) };
+        name[..n.max(0) as usize].to_vec()
     }
 
     unsafe extern "system" fn each(w: HWND, data: LPARAM) -> BOOL {
         let f = unsafe { &mut *(data as *mut Found) };
-        // Windows that aren't shown are the window library's own helpers.
-        if w != f.main && unsafe { IsWindowVisible(w) } != 0 {
+        // The window library has helper windows on this thread too, some of
+        // them marked visible; only the pop-outs share the map's class.
+        if w != f.main && unsafe { IsWindowVisible(w) } != 0 && class(w) == f.class {
             // On a top-level window this sets its owner, not its parent.
             unsafe { SetWindowLongPtrW(w, GWLP_HWNDPARENT, f.main as isize) };
             f.tied += 1;
@@ -81,7 +89,7 @@ mod imp {
 
     pub fn tie(main: RawWindowHandle) -> Option<usize> {
         let RawWindowHandle::Win32(h) = main else { return None };
-        let mut f = Found { main: h.hwnd.get() as HWND, tied: 0 };
+        let mut f = Found { main: h.hwnd.get() as HWND, class: class(h.hwnd.get() as HWND), tied: 0 };
         unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(each), &mut f as *mut Found as LPARAM) };
         Some(f.tied)
     }
