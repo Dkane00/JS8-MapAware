@@ -1305,7 +1305,7 @@ dependencies = [
 
 [[package]]
 name = "js8-mapaware"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "chrono",
  "dirs",
@@ -1314,6 +1314,7 @@ dependencies = [
  "image",
  "raw-window-handle",
  "rfd",
+ "ring",
  "rusqlite",
  "rustls",
  "serde",

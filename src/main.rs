@@ -51,6 +51,11 @@ fn args() -> Args {
             "--console" => a.console = true,
             "--update-licences" => a.update_licences = true,
             "--licences-from" => a.licences_from = Some(PathBuf::from(v())),
+            "-V" | "--version" => {
+                // An update runs this to check the new program (src/update.rs).
+                println!("JS8-MapAware {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
             "-h" | "--help" => {
                 println!("js8-mapaware [--host H] [--port 2442] [--console] [--window MINUTES (console)] [--db FILE] [--dump FILE]");
                 println!("js8-mapaware --update-licences | --licences-from DIR");
@@ -163,6 +168,12 @@ fn main() {
         if let Err(e) = r {
             eprintln!("Couldn't open the map window: {e}");
             std::process::exit(1);
+        }
+        // Updated: start the new program, with the same options.
+        if let Some(exe) = js8_mapaware::update::RESTART.lock().unwrap().take()
+            && let Err(e) = std::process::Command::new(&exe).args(std::env::args_os().skip(1)).spawn()
+        {
+            eprintln!("Updated, but couldn't start {}: {e}", exe.display());
         }
         return;
     }

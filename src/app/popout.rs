@@ -134,7 +134,8 @@ impl MapApp {
         if let Some(at) = p.at {
             b = b.with_position(at);
         }
-        let max_height = main.monitor_size.map_or(900.0, |m| m.y * 0.85);
+        // Some screens report no usable size.
+        let max_height = main.monitor_size.filter(|m| m.y > 400.0).map_or(900.0, |m| m.y * 0.85);
 
         p.shown = true;
         self.pop_outs.pops.insert(id, p);
@@ -177,7 +178,7 @@ impl MapApp {
                     body(self, ui);
                 });
                 let c = out.content_size;
-                let want = Vec2::new(c.x.max(width).ceil() + 2.0 * MARGIN, (c.y.ceil() + 2.0 * MARGIN).clamp(min_height, max_height));
+                let want = Vec2::new(c.x.max(width).ceil() + 2.0 * MARGIN, (c.y.ceil() + 2.0 * MARGIN).clamp(min_height, max_height.max(min_height)));
                 if let Some(p) = self.pop_outs.pops.get_mut(id)
                     && want != p.size
                 {

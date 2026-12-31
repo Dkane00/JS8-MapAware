@@ -15,6 +15,7 @@ use crate::tiles::TileLayer;
 
 mod popout;
 mod tile_download;
+mod update_window;
 use popout::{PopOuts, PopSize};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Key, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2,
@@ -112,6 +113,11 @@ pub struct Settings {
     /// Where JS8Call's API is: IP address (or computer name) and TCP port.
     pub js8_host: String,
     pub js8_port: u16,
+    /// Look for a new version once a day, when it was last looked
+    /// (ms), and a version the user chose not to be offered again.
+    pub check_updates: bool,
+    pub last_update_check: i64,
+    pub skipped_version: String,
 }
 
 /// JS8Call's own defaults for its TCP API.
@@ -160,6 +166,9 @@ impl Default for Settings {
             dl_max_z: 12,
             js8_host: JS8_DEFAULT_HOST.into(),
             js8_port: JS8_DEFAULT_PORT,
+            check_updates: true,
+            last_update_check: 0,
+            skipped_version: String::new(),
         }
     }
 }
@@ -544,6 +553,8 @@ pub struct MapApp {
     /// Download Map Tiles window and its state.
     win_dl: bool,
     dl: tile_download::DlUi,
+    win_update: bool,
+    up: update_window::UpdateUi,
     /// Callsign → watched groups it sent to in the time window.
     group_of: HashMap<String, Vec<String>>,
     new_group: String,
@@ -680,6 +691,8 @@ impl MapApp {
             win_groups: false,
             win_dl: false,
             dl: Default::default(),
+            win_update: false,
+            up: update_window::UpdateUi::at_start(),
             group_of: HashMap::new(),
             new_group: String::new(),
             group_note: String::new(),
@@ -1102,6 +1115,10 @@ impl MapApp {
                 self.confirm = None;
                 ui.close();
             }
+            if ui.button("Update").on_hover_text("Check for a new version of JS8-MapAware").clicked() {
+                self.win_update = true;
+                ui.close();
+            }
         });
     }
 
@@ -1125,6 +1142,7 @@ impl MapApp {
         self.settings_window(ctx, "Grid Database", |m| &mut m.win_db, Pos2::new(x - 120.0, y + 120.0), Self::database_section);
         self.settings_window(ctx, "Groups", |m| &mut m.win_groups, Pos2::new(x - 160.0, y + 160.0), Self::groups_section);
         self.settings_window(ctx, "Download Map Tiles", |m| &mut m.win_dl, Pos2::new(x - 60.0, y + 20.0), Self::tile_download_section);
+        self.settings_window(ctx, "Update", |m| &mut m.win_update, Pos2::new(x - 100.0, y + 60.0), Self::update_section);
         if !self.win_dl {
             self.dl.drawing = false;
         }
@@ -2657,6 +2675,7 @@ impl MapApp {
         }
         self.check_picked(ctx);
         self.dl_logic(ctx);
+        self.update_logic(ctx);
         self.apply_theme(ctx);
         self.rebuild_if_needed();
         self.keys(ctx);

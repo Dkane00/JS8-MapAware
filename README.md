@@ -37,8 +37,7 @@ No Rust or compiling needed.
   tools/install-linux.sh --desktop
   ```
 
-  This puts JS8-MapAware in the menu and an icon on the desktop. To update,
-  do the same with the newer download. To remove:
+  This puts JS8-MapAware in the menu and an icon on the desktop. To remove:
   `tools/install-linux.sh --uninstall` (your settings and data are kept).
 - **Windows 10 / 11**: download
   `js8-mapaware-…-windows-x86_64.zip`, unzip it and double-click
@@ -46,6 +45,17 @@ No Rust or compiling needed.
   time: click **More info**, then **Run anyway**.
 
 The user manual (PDF) is in both downloads.
+
+### Updating
+
+From version 0.1.6, JS8-MapAware checks for a new version once a day when it starts.
+Click **Update Now** and it downloads it, replaces itself and restarts. Your
+settings and data are kept. **Settings ▸ Update** checks any time, and can turn
+the check at startup off.
+
+Version 0.1.5 and older can't update themselves: download the newer file once
+and install it as above. A copy you built from source doesn't replace itself
+either; it only tells you a new version is out.
 
 ### Build from source
 
@@ -160,6 +170,7 @@ The **Settings** menu opens a small window for each group:
   below).
 - **Callsign Lookup** — download, update or delete the FCC / ISED data.
 - **Groups** — the JS8Call groups watched, their colors (see below).
+- **Update** — check for a new version, and whether to check at startup.
 - **Grid Database** — how much is stored, clear the heard stations or the
   remembered grids (all of them, or only those not heard for 3 months,
   6 months, 1 year, 1 year 6 months or 2 years), and open the data folder.
@@ -239,6 +250,7 @@ js8-mapaware [--host 127.0.0.1] [--port 2442] [--console] [--db FILE] [--dump FI
 
 - `--console` — print the station list in the terminal instead of the map
   (Linux; a Windows release build has no terminal window to print to).
+- `--version` — print the version and exit.
 - `--update-licences` — download the FCC / ISED data now and exit.
 - `--licences-from DIR` — build it from `l_amat.zip`, `amateur_delim.zip`,
   `US.zip` and `CA.zip` already in DIR.
@@ -267,6 +279,10 @@ itself: run `cargo build` before trying a change.
 
 ## Version history
 
+- **0.1.6** (2026-12-30) — JS8-MapAware updates itself: it checks for a new
+  version once a day at startup, and *Settings ▸ Update* checks any time.
+  A pop-out window no longer crashes the program on a screen that reports no
+  size. User manual updated.
 - **0.1.5** (2026-12-24) — the message log, forms, station info and Settings
   windows are separate desktop windows: they can be moved off the map window
   or onto another screen. User manual updated.

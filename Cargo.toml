@@ -1,6 +1,6 @@
 [package]
 name = "js8-mapaware"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 
 [profile.release]
@@ -14,6 +14,8 @@ earcutr = "0.5.0"
 eframe = { version = "0.35.0", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 raw-window-handle = "0.6"
+# Checksum of a downloaded update (src/update.rs); rustls already uses it.
+ring = "0.17"
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }

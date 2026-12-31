@@ -19,3 +19,4 @@ pub mod model;
 pub mod stations;
 pub mod tiledl;
 pub mod tiles;
+pub mod update;
